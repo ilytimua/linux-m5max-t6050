@@ -1,0 +1,20 @@
+#!/bin/sh
+# Boot report on the screen (run once by init as sysinit).
+
+# Quiet kernel messages so the report stays on screen
+echo 1 > /proc/sys/kernel/printk
+
+# Give the MTP coprocessor and HID interfaces time to come up
+sleep 5
+
+clear
+echo "==================== j714c: Linux userspace is alive ===================="
+fastfetch 2>/dev/null || { uname -r -v -m; grep -E 'MemTotal' /proc/meminfo; }
+echo "--- input devices"
+grep -E '^N: ' /proc/bus/input/devices || echo "(none)"
+echo "--- mtp / keyboard"
+dmesg | grep -iE "rtkit-helper|dchid|dockchannel|apple-dart.*(error|fault)" | grep -v "Discovered\|Starting system" | tail -8
+echo "--- internal SSD (writes only to the J714CLNX partition)"
+ls /sys/block | grep nvme || echo "(no NVMe disk; see nvme-check)"
+echo "========================================================================="
+echo "Commands: nvme-check, nvme-write-test, fastfetch, dmesg | less, reboot. Power off: poweroff, then hold the power button."

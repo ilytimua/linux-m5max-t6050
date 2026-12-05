@@ -1,0 +1,15 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): other candidate CPU start blocks in PMGR reg[0]
+# (offsets used by earlier Apple SoCs: 0x54000, 0x34000, 0x28000) next to the known
+# one (0x88000, reads 0x3fffe-like masks). Look for a per-core mask of waiting cores.
+# Prints the address before each read (a hang shows where). Run without a pipe.
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+
+for off in 0x88000 0x54000 0x34000 0x28000; do
+    a=$(printf '0x%x' $((0x280600000 + off)))
+    echo ">> $a (+$off)"
+    echo "r $a 12" > $M && cat $M
+done
+echo "=== done"

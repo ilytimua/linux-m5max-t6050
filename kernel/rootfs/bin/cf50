@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read-only check of +0x0050 DVFS_STATUS on t6050 (run as: j cf50)
+OUT=/root/cpufreq-status.log
+python3 /mnt/esp/j714c/cpufreq-probe --status-only --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

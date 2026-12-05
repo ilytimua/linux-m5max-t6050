@@ -1,0 +1,38 @@
+#!/bin/sh
+# SMP bring-up experiment 6: cpu-impl-reg +0x18 is 3 on every waiting core and 0 on
+# the running cpu0 (smp-impl). Clear it on one waiting core and look for the core in
+# the reset-vector stub; then also the PMGR start request.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+
+echo "=== P: cpu14 (0x212250000) +0x18: 3 -> 2 -> 0"
+wr 0x212250018 0x2
+show
+wr 0x212250018 0x0
+show
+rd 0x212250010 4
+echo "=== Q: + PMGR start of core 14"
+wr 0x280688004 0x4000
+wr 0x280688010 0x4
+show
+rd 0x212250010 4
+
+echo "=== R: cpu15 (0x212350000): PMGR start first, then +0x18 = 0"
+wr 0x280688004 0x8000
+wr 0x280688010 0x8
+show
+wr 0x212350018 0x0
+show
+rd 0x212350010 4
+echo "=== done"

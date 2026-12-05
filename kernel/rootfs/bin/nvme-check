@@ -1,0 +1,21 @@
+#!/bin/sh
+# Read-only check of the internal SSD (Apple ANS NVMe). Writes nothing to the disk.
+echo "--- kernel log: power, SART, ANS, NVMe"
+dmesg | grep -iE "pwrstate|sart|nvme|blocked" | grep -v "RTKit: syslog" | tail -25
+echo "--- disks and partitions"
+cat /proc/partitions
+for d in /sys/block/nvme*; do
+    [ -e "$d" ] || { echo "no NVMe disk found"; break; }
+    n=${d##*/}
+    echo "$n: model '$(cat $d/device/model 2>/dev/null)', size $(( $(cat $d/size) / 2048 / 1024 )) GiB, ro=$(cat $d/ro)"
+    for p in $d/${n}p*; do
+        [ -e "$p" ] && echo "  ${p##*/}: $(( $(cat $p/size) / 2048 )) MiB, ro=$(cat $p/ro)"
+    done
+done
+echo "--- read test: first 1 MiB of nvme0n1"
+if [ -b /dev/nvme0n1 ]; then
+    dd if=/dev/nvme0n1 bs=4096 count=256 2>/dev/null | md5sum
+    bs=$(cat /sys/block/nvme0n1/queue/logical_block_size)
+    echo "logical block size: $bs"
+    dd if=/dev/nvme0n1 bs=$bs skip=1 count=1 2>/dev/null | head -c 8; echo "  (GPT header expected: EFI PART)"
+fi

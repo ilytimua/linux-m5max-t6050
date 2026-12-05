@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Power on GPU PMGR group 3 domains (0x168 AFR -> 0x16a GFX), read ASC status
+registers, and cleanly power them back off on t6050 (M5 Max).
+
+Uses /dev/mem (O_RDWR | O_SYNC) with single 32-bit loads/stores and flushes +
+fsyncs log output before every MMIO access.
+"""
+import argparse
+import ctypes
+import errno
+import os
+import sys
+import time
+
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+ADDR_GPX = 0x2300E80000  # 0x167 GPX
+ADDR_AFR = 0x2300E80100  # 0x168 AFR
+ADDR_GFX = 0x2300E80110  # 0x16a GFX
+
+ASC_BLOCKS = [
+    ("gfx-asc (GFX)", 0x2302600000),
+    ("gfx1-asc (GFX1)", 0x2302E00000),
+]
+
+ASC_REGS = [
+    ("CPU_CONTROL", 0x0044),
+    ("CPU_STATUS", 0x0048),
+    ("INBOX_CTRL", 0x8110),
+    ("OUTBOX_CTRL", 0x8114),
+]
+
+SGX_BASE = 0x2300000000
+SGX_ID_REGS = [
+    ("ID_VERSION", 0xD04000),
+    ("ID_UNK08", 0xD04008),
+    ("ID_COUNTS_1", 0xD04010),
+    ("ID_COUNTS_2", 0xD04014),
+    ("ID_UNK18", 0xD04018),
+    ("ID_CLUSTERS", 0xD0401C),
+    ("CORE_MASK_0 (G13/G14G)", 0xD01500),
+    ("CORE_MASK_1 (G13/G14G)", 0xD01514),
+    ("CORE_MASKS_G14X[0]", 0xE01500),
+    ("CORE_MASKS_G14X[1]", 0xE01504),
+    ("CORE_MASKS_G14X[2]", 0xE01508),
+]
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True):
+        text = f"{msg}{end}"
+        sys.stdout.write(text)
+        if flush:
+            sys.stdout.flush()
+        if self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DevMemRW:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def read32(self, addr):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + 4 > self.page_size:
+            raise ValueError(f"unaligned 32-bit read across page boundary: {addr:#x}")
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            return ctypes.c_uint32.from_address(ptr + page_off).value
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+    def write32(self, addr, val):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + 4 > self.page_size:
+            raise ValueError(f"unaligned 32-bit write across page boundary: {addr:#x}")
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            ctypes.c_uint32.from_address(ptr + page_off).value = val & 0xFFFFFFFF
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+
+def decode_pstate(val):
+    return (
+        f"desired={val & 0xf:#x} actual={(val >> 4) & 0xf:#x} "
+        f"reset={(val >> 31) & 1} dis={(val >> 10) & 1}"
+    )
+
+
+def decode_asc_reg(name, val):
+    if name == "CPU_CONTROL":
+        return f"RUN={(val >> 4) & 1}"
+    if name == "CPU_STATUS":
+        return f"RUNNING={val & 1} STOPPED={(val >> 1) & 1} IDLE={(val >> 5) & 1}"
+    if "CTRL" in name:
+        return (
+            f"EN={val & 1} WPTR={(val >> 8) & 0xF} RPTR={(val >> 12) & 0xF} "
+            f"FULL={(val >> 16) & 1} EMPTY={(val >> 17) & 1} "
+            f"OVF={(val >> 18) & 1} FIFOCNT={(val >> 20) & 0xF}"
+        )
+    return ""
+
+
+def set_pmgr_state(devmem, log, name, addr, target, clear_reset=False, timeout_s=0.1):
+    log.write(f"  {name:12s} @ {addr:#012x} -> {target:#x}: ", end="", flush=True)
+    cur = devmem.read32(addr)
+    if clear_reset:
+        new_val = (cur & ~((1 << 31) | 0xF)) | (target & 0xF)
+    else:
+        new_val = (cur & ~0xF) | (target & 0xF)
+    devmem.write32(addr, new_val)
+
+    deadline = time.monotonic() + timeout_s
+    val = devmem.read32(addr)
+    while ((val >> 4) & 0xF) != (target & 0xF) and time.monotonic() < deadline:
+        time.sleep(0.001)
+        val = devmem.read32(addr)
+    ok = ((val >> 4) & 0xF) == (target & 0xF)
+    log.write(f"{val:#010x} ({decode_pstate(val)}) -> {'OK' if ok else 'TIMEOUT'}")
+    return ok, val
+
+
+def read_logged32(devmem, log, name, addr, decoder=None):
+    log.write(f"  {name:24s} @ {addr:#012x}: ", end="", flush=True)
+    try:
+        val = devmem.read32(addr)
+        extra = decoder(name, val) if decoder else ""
+        log.write(f"{val:#010x}" + (f" ({extra})" if extra else ""))
+        return val
+    except OSError as e:
+        log.write(f"ERROR: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return None
+
+
+def run_probe(args, log):
+    try:
+        devmem = DevMemRW()
+    except OSError as e:
+        log.write(f"ERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return 1
+
+    afr_on = False
+    gfx_on = False
+    try:
+        log.write("=== 1. Initial PMGR group 3 GPU domains ===")
+        for name, addr in [("0x167 GPX", ADDR_GPX), ("0x168 AFR", ADDR_AFR), ("0x16a GFX", ADDR_GFX)]:
+            log.write(f"  {name:12s} @ {addr:#012x}: ", end="", flush=True)
+            v = devmem.read32(addr)
+            log.write(f"{v:#010x} ({decode_pstate(v)})")
+
+        log.write("\n=== 2. Power ON 0x168 AFR -> 0x16a GFX ===")
+        afr_on, _ = set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0xF, clear_reset=True)
+        if not afr_on:
+            log.write("  ABORT: 0x168 AFR did not reach 0xf")
+            return 1
+        gfx_on, _ = set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0xF, clear_reset=True)
+        if not gfx_on:
+            log.write("  ABORT: 0x16a GFX did not reach 0xf")
+            return 1
+
+        log.write("\n=== 3. GFX ASC / GFX1 ASC status registers (32-bit read-only) ===")
+        for blk_name, base in ASC_BLOCKS:
+            log.write(f"\n[{blk_name} @ {base:#x}]")
+            for rname, off in ASC_REGS:
+                read_logged32(devmem, log, rname, base + off, decoder=decode_asc_reg)
+
+        if args.sgx:
+            log.write("\n=== 4. SGX ID registers (unverified on G17) ===")
+            for rname, off in SGX_ID_REGS:
+                read_logged32(devmem, log, rname, SGX_BASE + off)
+        else:
+            log.write("\n=== 4. SGX ID registers skipped (pass --sgx to include) ===")
+    finally:
+        log.write("\n=== 5. Power OFF 0x16a GFX -> 0x168 AFR ===")
+        if gfx_on:
+            try:
+                set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x16a GFX power-off ERROR: {e}")
+        if afr_on:
+            try:
+                set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x168 AFR power-off ERROR: {e}")
+        devmem.close()
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Safe PMGR GPU power-on + ASC status probe for t6050 Linux")
+    parser.add_argument("--sgx", action="store_true", help="Also read SGX ID registers (unverified offsets on G17)")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print("This probe accesses /dev/mem and must be run as root.", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(args, log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

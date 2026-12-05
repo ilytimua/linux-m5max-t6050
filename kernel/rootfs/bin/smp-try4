@@ -1,0 +1,22 @@
+#!/bin/sh
+# SMP bring-up experiment 4: does the stub really reach DRAM at the reset vector
+# (the stage 1 m1n1 range may be write-protected)? Then one full start request
+# for core 15 (PCPU core 3): +0x4 bit 15, cluster words +0x1c and +0x10 bit 3.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+echo "=== K: core 15 (PCPU core 3)"
+wr 0x280688004 0x8000
+wr 0x28068801c 0x8
+wr 0x280688010 0x8
+show
+echo "=== done"

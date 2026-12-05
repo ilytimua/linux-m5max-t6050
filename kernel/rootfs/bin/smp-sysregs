@@ -1,0 +1,21 @@
+#!/bin/sh
+# SMP recon (read-only): system registers of the boot core - RVBAR_EL2 (where this core
+# entered after its own reset) and Apple's CTRR/CTXR read-only / execute-only regions,
+# in EL1, EL2, EL12 and per-cluster ACC copies. On M4+ m1n1 knows a CTRR_C area left
+# enabled only on secondary cores; omarchy-m5 found RVBAR_EL2 = 0x1fc08c000 (SRAM) on
+# M5 Pro. Each register is read by its own write; an encoding this core lacks oopses
+# only that "echo" (the line then says TRAPPED), the script goes on with the next one.
+# Needs the kernel with j714c_smp/sysreg. Run directly on the console (no pipe).
+S=/sys/kernel/debug/j714c_smp/sysreg
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] || { echo "no $S (old kernel?)"; exit 1; }
+dmesg -n 1 2>/dev/null	# keep a possible oops off the console; it stays in dmesg
+i=0
+while :; do
+    (echo $i > $S) 2>/dev/null
+    l=$(cat $S)
+    [ "$l" = end ] && break
+    echo "$l"
+    i=$((i + 1))
+done
+echo "=== done ($i registers; oops details, if any: dmesg | grep -A3 -i undef)"

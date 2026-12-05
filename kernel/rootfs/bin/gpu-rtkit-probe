@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Minimal RTKit HELLO / EPMAP probe for gfx-asc and gfx1-asc on t6050 (M5 Max).
+
+Powers on 0x168 AFR -> 0x16a GFX, reads 64-bit IORVBARs, starts each ASC CPU
+via ascwrap-v6 CPU_CONTROL (0x10), handles RTKit HELLO and EPMAP handshakes to
+capture exact G17 firmware version and endpoint bitmap, then cleanly halts both
+ASCs and powers GFX -> AFR back off.
+"""
+import argparse
+import ctypes
+import errno
+import os
+import sys
+import time
+
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+ADDR_GPX = 0x2300E80000  # 0x167 GPX
+ADDR_AFR = 0x2300E80100  # 0x168 AFR
+ADDR_GFX = 0x2300E80110  # 0x16a GFX
+
+ASC_CPU_CONTROL = 0x0044
+ASC_CPU_STATUS = 0x0048
+ASC_CPU_CONTROL_START = 0x10
+
+ASC_MBOX_A2I_CONTROL = 0x8110
+ASC_MBOX_I2A_CONTROL = 0x8114
+ASC_MBOX_A2I_SEND0 = 0x8800
+ASC_MBOX_A2I_SEND1 = 0x8808
+ASC_MBOX_I2A_RECV0 = 0x8830
+ASC_MBOX_I2A_RECV1 = 0x8838
+
+ASC_MBOX_CONTROL_FULL = 1 << 16
+ASC_MBOX_CONTROL_EMPTY = 1 << 17
+
+RTKIT_MGMT_HELLO = 1
+RTKIT_MGMT_HELLO_ACK = 2
+RTKIT_MGMT_START_EP = 5
+RTKIT_MGMT_IOP_PWR_STATE = 6
+RTKIT_MGMT_IOP_PWR_STATE_ACK = 7
+RTKIT_MGMT_EPMAP = 8
+RTKIT_MGMT_EPMAP_REPLY = 8
+RTKIT_MGMT_AP_PWR_STATE = 0xB
+RTKIT_PWR_OFF = 0x0
+RTKIT_PWR_QUIESCED = 0x10
+RTKIT_PWR_ON = 0x20
+
+PMGR_DEV_DISABLE = 1 << 10
+PMGR_RESET = 1 << 31
+
+MGMT_NAMES = {
+    1: "HELLO",
+    2: "HELLO_ACK",
+    5: "START_EP",
+    6: "IOP_PWR_STATE",
+    7: "IOP_PWR_STATE_ACK",
+    8: "EPMAP",
+    0xB: "AP_PWR_STATE",
+}
+
+ASCS = [
+    ("gfx-asc (GFX)", 0x2302600000, 0x2302050000),
+    ("gfx1-asc (GFX1)", 0x2302E00000, 0x2302850000),
+]
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True):
+        text = f"{msg}{end}"
+        sys.stdout.write(text)
+        if flush:
+            sys.stdout.flush()
+        if self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DevMemRW:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def _mmap_rw(self, addr, width, write_val=None):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + width > self.page_size:
+            raise ValueError(f"unaligned {width * 8}-bit access across page boundary: {addr:#x}")
+        prot = PROT_READ if write_val is None else (PROT_READ | PROT_WRITE)
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, prot, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            ctype = ctypes.c_uint32 if width == 4 else ctypes.c_uint64
+            if write_val is None:
+                return ctype.from_address(ptr + page_off).value
+            ctype.from_address(ptr + page_off).value = write_val
+            return None
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+    def read32(self, addr):
+        return self._mmap_rw(addr, 4)
+
+    def write32(self, addr, val):
+        self._mmap_rw(addr, 4, val & 0xFFFFFFFF)
+
+    def read64(self, addr):
+        return self._mmap_rw(addr, 8)
+
+    def write64(self, addr, val):
+        self._mmap_rw(addr, 8, val & 0xFFFFFFFFFFFFFFFF)
+
+
+def set_pmgr_state(devmem, log, name, addr, target, clear_reset=False, timeout_s=0.1):
+    log.write(f"  {name:12s} @ {addr:#012x} -> {target:#x}: ", end="", flush=True)
+    cur = devmem.read32(addr)
+    if clear_reset:
+        new_val = (cur & ~((1 << 31) | 0xF)) | (target & 0xF)
+    else:
+        new_val = (cur & ~0xF) | (target & 0xF)
+    devmem.write32(addr, new_val)
+
+    deadline = time.monotonic() + timeout_s
+    val = devmem.read32(addr)
+    while ((val >> 4) & 0xF) != (target & 0xF) and time.monotonic() < deadline:
+        time.sleep(0.001)
+        val = devmem.read32(addr)
+    ok = ((val >> 4) & 0xF) == (target & 0xF)
+    log.write(f"{val:#010x} (actual={(val >> 4) & 0xf:#x} reset={(val >> 31) & 1}) -> {'OK' if ok else 'TIMEOUT'}")
+    return ok
+
+
+def halt_asc(devmem, base):
+    val = devmem.read32(base + ASC_CPU_CONTROL)
+    devmem.write32(base + ASC_CPU_CONTROL, val & ~ASC_CPU_CONTROL_START)
+    val = devmem.read32(base + ASC_CPU_CONTROL)
+    devmem.write32(base + ASC_CPU_CONTROL, val & ~0x20)
+
+
+def pmgr_reset_domain(devmem, log, name, addr):
+    val = devmem.read32(addr)
+    if ((val >> 4) & 0xF) != 0xF:
+        log.write(f"  {name:12s} @ {addr:#012x}: reset skipped (actual={(val >> 4) & 0xf:#x})")
+        return False
+    devmem.write32(addr, val | PMGR_DEV_DISABLE)
+    devmem.write32(addr, val | PMGR_DEV_DISABLE | PMGR_RESET)
+    time.sleep(0.001)
+    devmem.write32(addr, (val | PMGR_DEV_DISABLE) & ~PMGR_RESET)
+    devmem.write32(addr, val & ~(PMGR_DEV_DISABLE | PMGR_RESET))
+    after = devmem.read32(addr)
+    log.write(
+        f"  {name:12s} @ {addr:#012x}: PMGR_RESET -> {after:#010x} "
+        f"(actual={(after >> 4) & 0xf:#x} reset={(after >> 31) & 1})"
+    )
+    return True
+
+
+def asc_send(devmem, base, msg0, msg1):
+    deadline = time.monotonic() + 0.1
+    while (devmem.read32(base + ASC_MBOX_A2I_CONTROL) & ASC_MBOX_CONTROL_FULL) and time.monotonic() < deadline:
+        time.sleep(0.0005)
+    devmem.write64(base + ASC_MBOX_A2I_SEND0, msg0)
+    devmem.write64(base + ASC_MBOX_A2I_SEND1, msg1)
+
+
+def send_start_ep(devmem, log, base, ep):
+    msg0 = (RTKIT_MGMT_START_EP << 52) | (ep << 32) | (1 << 1)
+    log.write(f"    -> sending START_EP ep={ep} ({ep:#x}) msg0={msg0:#018x}")
+    asc_send(devmem, base, msg0, 0)
+
+
+def poll_extra_messages(devmem, log, base, duration_s, state, max_msgs=32, stop_on_pwr_ack=False):
+    start_t = time.monotonic()
+    while state["msg_count"] < max_msgs and (time.monotonic() - start_t) < duration_s:
+        ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+        if ctrl & ASC_MBOX_CONTROL_EMPTY:
+            time.sleep(0.002)
+            continue
+
+        msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+        msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+        state["msg_count"] += 1
+        idx = state["msg_count"]
+        ep = msg1 & 0xFF
+
+        if ep == 0:
+            mtype = (msg0 >> 52) & 0xFF
+            mname = MGMT_NAMES.get(mtype, f"TYPE_{mtype:#x}")
+            log.write(f"  rx[{idx:2d}] ep=0 ({mname}): msg0={msg0:#018x} msg1={msg1:#010x}")
+            if mtype == RTKIT_MGMT_IOP_PWR_STATE_ACK:
+                state["iop_pwr_ack"] = True
+                log.write(f"    IOP_PWR_STATE_ACK pwr={msg0 & 0xFFFF:#x}")
+                if stop_on_pwr_ack:
+                    break
+        else:
+            btype = (msg0 >> 52) & 0xF
+            n_4k = (msg0 >> 44) & 0xFF
+            iova = msg0 & ((1 << 42) - 1)
+            log.write(
+                f"  rx[{idx:2d}] ep={ep} ({ep:#x}): msg0={msg0:#018x} msg1={msg1:#010x} "
+                f"(btype={btype} pages_4k={n_4k} iova={iova:#x})"
+            )
+            if ep == 1 and btype == 1 and iova != 0:
+                log.write(f"    -> acking pre-allocated ep=1 buffer iova={iova:#x}")
+                asc_send(devmem, base, msg0, 1)
+
+
+def send_clean_stop(devmem, log, base, state):
+    log.write("  --- --clean-stop phase ---")
+    ap_quiesce = (RTKIT_MGMT_AP_PWR_STATE << 52) | RTKIT_PWR_QUIESCED
+    log.write(f"    -> sending AP_PWR_STATE(QUIESCED=0x10) msg0={ap_quiesce:#018x}")
+    asc_send(devmem, base, ap_quiesce, 0)
+    iop_off = (RTKIT_MGMT_IOP_PWR_STATE << 52) | RTKIT_PWR_OFF
+    log.write(f"    -> sending IOP_PWR_STATE(OFF=0x0) msg0={iop_off:#018x}")
+    asc_send(devmem, base, iop_off, 0)
+    state["iop_pwr_ack"] = False
+    poll_extra_messages(devmem, log, base, 0.5, state, max_msgs=64, stop_on_pwr_ack=True)
+
+
+def probe_one_asc(devmem, log, name, base, iorvbar_addr, start_eps=False, clean_stop=False, wake_if_sleeping=False):
+    log.write(f"\n=== [{name} @ {base:#x}] ===")
+    log.write(f"  IORVBAR      @ {iorvbar_addr:#012x}: ", end="", flush=True)
+    try:
+        rvbar = devmem.read64(iorvbar_addr)
+        log.write(f"{rvbar:#018x}")
+    except OSError as e:
+        log.write(f"ERROR: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+
+    log.write(f"  init CPU_CTL @ {base + ASC_CPU_CONTROL:#012x}: ", end="", flush=True)
+    ctl = devmem.read32(base + ASC_CPU_CONTROL)
+    log.write(f"{ctl:#010x}")
+
+    log.write(f"  init CPU_STS @ {base + ASC_CPU_STATUS:#012x}: ", end="", flush=True)
+    sts = devmem.read32(base + ASC_CPU_STATUS)
+    log.write(f"{sts:#010x}")
+
+    log.write(f"  init A2I_CTL @ {base + ASC_MBOX_A2I_CONTROL:#012x}: ", end="", flush=True)
+    a2i = devmem.read32(base + ASC_MBOX_A2I_CONTROL)
+    log.write(f"{a2i:#010x}")
+
+    log.write(f"  init I2A_CTL @ {base + ASC_MBOX_I2A_CONTROL:#012x}: ", end="", flush=True)
+    i2a = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+    log.write(f"{i2a:#010x}")
+
+    log.write(f"  starting ASC (CPU_CONTROL = {ASC_CPU_CONTROL_START:#x})...", flush=True)
+    devmem.write32(base + ASC_CPU_CONTROL, ASC_CPU_CONTROL_START)
+
+    start_t = time.monotonic()
+    last_msg_t = start_t
+    epmap_done = False
+    msg_count = 0
+    endpoints = []
+
+    while msg_count < 32:
+        now = time.monotonic()
+        if now - start_t > 1.5:
+            break
+        if epmap_done and (now - last_msg_t) > 0.3:
+            break
+
+        ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+        if ctrl & ASC_MBOX_CONTROL_EMPTY:
+            time.sleep(0.002)
+            continue
+
+        msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+        msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+        last_msg_t = time.monotonic()
+        msg_count += 1
+        ep = msg1 & 0xFF
+
+        if ep == 0:
+            mtype = (msg0 >> 52) & 0xFF
+            mname = MGMT_NAMES.get(mtype, f"TYPE_{mtype:#x}")
+            log.write(f"  rx[{msg_count:2d}] ep=0 ({mname}): msg0={msg0:#018x} msg1={msg1:#010x}")
+            if mtype == RTKIT_MGMT_HELLO:
+                min_ver = msg0 & 0xFFFF
+                max_ver = (msg0 >> 16) & 0xFFFF
+                ver = min(12, max_ver) if max_ver >= min_ver else min_ver
+                if ver < min_ver:
+                    ver = min_ver
+                log.write(f"    HELLO min_ver={min_ver} max_ver={max_ver} -> sending HELLO_ACK ver={ver}")
+                ack0 = (RTKIT_MGMT_HELLO_ACK << 52) | (ver << 16) | ver
+                asc_send(devmem, base, ack0, 0)
+            elif mtype == RTKIT_MGMT_EPMAP:
+                done = (msg0 >> 51) & 1
+                ebase = (msg0 >> 32) & 0x7
+                bitmap = msg0 & 0xFFFFFFFF
+                eps = [ebase * 32 + b for b in range(32) if (bitmap >> b) & 1]
+                endpoints.extend(eps)
+                log.write(f"    EPMAP base={ebase} done={done} bitmap={bitmap:#010x} eps={eps}")
+                reply0 = (RTKIT_MGMT_EPMAP_REPLY << 52) | (ebase << 32) | ((1 << 51) if done else 1)
+                asc_send(devmem, base, reply0, 0)
+                if done:
+                    epmap_done = True
+        else:
+            log.write(f"  rx[{msg_count:2d}] ep={ep}: msg0={msg0:#018x} msg1={msg1:#010x}")
+
+    if start_eps and epmap_done:
+        state = {"msg_count": msg_count, "iop_pwr_ack": False}
+        log.write("  --- --start-eps phase ---")
+        send_start_ep(devmem, log, base, 1)
+        poll_extra_messages(devmem, log, base, 0.5, state, max_msgs=64)
+
+        if not state["iop_pwr_ack"]:
+            pwr_msg0 = (RTKIT_MGMT_IOP_PWR_STATE << 52) | RTKIT_PWR_ON
+            log.write(f"    -> sending IOP_PWR_STATE(ON=0x20) msg0={pwr_msg0:#018x}")
+            asc_send(devmem, base, pwr_msg0, 0)
+            poll_extra_messages(devmem, log, base, 0.5, state, max_msgs=64, stop_on_pwr_ack=True)
+
+        ap_msg0 = (RTKIT_MGMT_AP_PWR_STATE << 52) | RTKIT_PWR_ON
+        log.write(f"    -> sending AP_PWR_STATE(ON=0x20) msg0={ap_msg0:#018x}")
+        asc_send(devmem, base, ap_msg0, 0)
+
+        for ep in (32, 33):
+            if ep in endpoints:
+                send_start_ep(devmem, log, base, ep)
+        poll_extra_messages(devmem, log, base, 1.0, state, max_msgs=64)
+
+        if clean_stop:
+            send_clean_stop(devmem, log, base, state)
+
+        msg_count = state["msg_count"]
+    elif wake_if_sleeping and not epmap_done:
+        state = {"msg_count": msg_count, "iop_pwr_ack": False}
+        log.write("  --- --wake-if-sleeping phase ---")
+        pwr_msg0 = (RTKIT_MGMT_IOP_PWR_STATE << 52) | RTKIT_PWR_ON
+        log.write(f"    -> sending IOP_PWR_STATE(ON=0x20) msg0={pwr_msg0:#018x}")
+        asc_send(devmem, base, pwr_msg0, 0)
+        poll_extra_messages(devmem, log, base, 0.5, state, max_msgs=64, stop_on_pwr_ack=True)
+
+        ap_msg0 = (RTKIT_MGMT_AP_PWR_STATE << 52) | RTKIT_PWR_ON
+        log.write(f"    -> sending AP_PWR_STATE(ON=0x20) msg0={ap_msg0:#018x}")
+        asc_send(devmem, base, ap_msg0, 0)
+        poll_extra_messages(devmem, log, base, 0.5, state, max_msgs=64)
+
+        if clean_stop:
+            send_clean_stop(devmem, log, base, state)
+
+        msg_count = state["msg_count"]
+
+    log.write(f"  end  CPU_STS @ {base + ASC_CPU_STATUS:#012x}: ", end="", flush=True)
+    end_sts = devmem.read32(base + ASC_CPU_STATUS)
+    log.write(f"{end_sts:#010x} (msgs={msg_count} endpoints={sorted(set(endpoints))})")
+
+    log.write("  halting ASC (halt_asc CPU_CONTROL)...", flush=True)
+    halt_asc(devmem, base)
+
+
+def run_one_cycle(devmem, args, log):
+    afr_on = False
+    gfx_on = False
+    try:
+        log.write("=== 1. Power ON 0x168 AFR -> 0x16a GFX ===")
+        gpx = devmem.read32(ADDR_GPX)
+        log.write(f"  0x167 GPX    @ {ADDR_GPX:#012x}: {gpx:#010x} (actual={(gpx >> 4) & 0xf:#x})")
+        afr_on = set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0xF, clear_reset=True)
+        if not afr_on:
+            return 1
+        gfx_on = set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0xF, clear_reset=True)
+        if not gfx_on:
+            return 1
+
+        for name, base, iorvbar in ASCS:
+            probe_one_asc(
+                devmem,
+                log,
+                name,
+                base,
+                iorvbar,
+                start_eps=args.start_eps,
+                clean_stop=args.clean_stop,
+                wake_if_sleeping=args.wake_if_sleeping,
+            )
+    finally:
+        log.write("\n=== 2. Halt ASCs & Power OFF 0x16a GFX -> 0x168 AFR ===")
+        if gfx_on:
+            for name, base, _ in ASCS:
+                try:
+                    halt_asc(devmem, base)
+                except Exception as e:
+                    log.write(f"  halt {name} ERROR: {e}")
+            if args.pmgr_reset:
+                try:
+                    pmgr_reset_domain(devmem, log, "0x16a GFX", ADDR_GFX)
+                except Exception as e:
+                    log.write(f"  0x16a GFX reset ERROR: {e}")
+            try:
+                set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x16a GFX power-off ERROR: {e}")
+        if afr_on:
+            try:
+                set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x168 AFR power-off ERROR: {e}")
+
+    return 0
+
+
+def run_probe(args, log):
+    try:
+        devmem = DevMemRW()
+    except OSError as e:
+        log.write(f"ERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return 1
+
+    cycles = 2 if args.twice else 1
+    rc = 0
+    try:
+        for cycle in range(1, cycles + 1):
+            if cycles > 1:
+                log.write(f"\n=== CYCLE {cycle}/{cycles} ===")
+            rc = run_one_cycle(devmem, args, log)
+            if rc != 0:
+                return rc
+            if cycle < cycles:
+                time.sleep(0.05)
+    finally:
+        devmem.close()
+
+    return rc
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Minimal RTKit HELLO/EPMAP probe for G17 GPU ASCs on t6050")
+    parser.add_argument("--start-eps", action="store_true", help="Also send START_EP(1, 32, 33) and power state ON")
+    parser.add_argument("--clean-stop", action="store_true", help="Send AP_PWR_STATE(0x10) and IOP_PWR_STATE(0x0) before halting ASCs")
+    parser.add_argument("--wake-if-sleeping", action="store_true", help="Send IOP/AP_PWR_STATE(0x20) if ASC does not emit HELLO/EPMAP")
+    parser.add_argument("--pmgr-reset", action="store_true", help="Assert/deassert PMGR_RESET on 0x16a GFX before power-off")
+    parser.add_argument("--twice", action="store_true", help="Run two back-to-back power-on/boot/shutdown cycles")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print("This probe accesses /dev/mem and must be run as root.", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(args, log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

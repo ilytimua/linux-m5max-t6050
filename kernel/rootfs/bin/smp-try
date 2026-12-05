@@ -1,0 +1,35 @@
+#!/bin/sh
+# SMP bring-up experiment: put a marker stub at the locked reset vector (RVBAR),
+# then try the core start requests one by one and look for cores in the stub.
+# Run directly on the console (no pipe: a hang would hide buffered output).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+echo "--- start block (PMGR +0x88000)"
+rd 0x280688000 4
+
+echo "=== A: W1C linear core bit, core 14 (PCPU core 2)"
+wr 0x280688004 0x4000
+show
+rd 0x280688000 4
+
+echo "=== B: macOS configMiscCores style, cluster 2 core 2"
+wr 0x280688004 0x4
+wr 0x280688010 0x4
+show
+
+echo "=== C: macOS style, cluster 0 core 1"
+wr 0x280688004 0x1
+wr 0x280688008 0x2
+show
+rd 0x280688000 4
+echo "=== done"

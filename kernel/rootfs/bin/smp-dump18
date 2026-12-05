@@ -1,0 +1,46 @@
+#!/bin/sh
+# SMP recon 18 (read-only for the hardware): dump the memory a secondary core may execute
+# on t6050 - the CTXR_D window (iBoot runtime just below the stage 1 m1n1 base / RVBAR)
+# and the CTRR_C window - as hex text, for disassembly on the Mac.
+# smp-sysregs: secondary cores get locked execute-only windows (ACC_CTXR_*), and RVBAR
+# lies one page above the end of CTXR_D, so a woken core cannot run at RVBAR.
+# Run on a fresh boot (smp-try17 overwrites the CTRR_C window). Output: dump18.txt on the
+# USB stick (sda1, the ESP is read-only under Linux) if one is plugged in, else /root
+# (Apple code - keep it local).
+# Needs the kernel with j714c_smp/sysreg and "rphys". Run directly on the console.
+S=/sys/kernel/debug/j714c_smp
+[ -e $S/ctl ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S/sysreg ] || { echo "no $S/sysreg (old kernel?)"; exit 1; }
+dmesg -n 1 2>/dev/null
+
+reg() { (echo $1 > $S/sysreg) 2>/dev/null; awk '{print $NF}' $S/sysreg; }
+# dump NAME LWR_INDEX UPR_INDEX
+dump() {
+    lo=$((0x$(reg $2))); hi=$(( (0x$(reg $3) + 0xfff) & ~0xfff ))
+    echo "# $1 $(printf '0x%x..0x%x' $lo $hi)" >> $OUT
+    a=$lo
+    while [ $a -lt $hi ]; do
+        printf '>> %s %x   \r' $1 $a
+        echo "rphys $(printf '%x' $a) 40" > $S/ctl 2>/dev/null || { echo "refused at $(printf '%x' $a)"; return; }
+        cat $S/ctl >> $OUT
+        a=$((a + 256))
+    done
+    printf '>> %s done (%d bytes)          \n' $1 $((hi - lo))
+}
+
+if [ -b /dev/sda1 ]; then
+    mkdir -p /mnt/usb
+    mountpoint -q /mnt/usb || mount /dev/sda1 /mnt/usb || { echo "cannot mount /dev/sda1"; exit 1; }
+    OUT=/mnt/usb/dump18.txt
+else
+    echo "no USB stick (sda1): writing to /root"
+    OUT=/root/dump18.txt
+fi
+: > $OUT
+echo "# RVBAR(cpu-impl) $(echo 'q 0x210050000 1' > /sys/kernel/debug/j714c/mmio; cut -d' ' -f2 /sys/kernel/debug/j714c/mmio)" >> $OUT
+dump CTXR_D 24 25
+dump CTRR_C 5 6
+n=$(wc -l < $OUT)
+sync
+[ "$OUT" = /mnt/usb/dump18.txt ] && umount /mnt/usb
+echo "=== done: $OUT ($n lines)"

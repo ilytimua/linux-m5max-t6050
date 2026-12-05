@@ -1,0 +1,510 @@
+diff --git a/Makefile b/Makefile
+index 336edc9..16f3cf7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -62,7 +62,7 @@ BASE_CFLAGS := -O2 -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
+ 	-ffreestanding -fpic -ffunction-sections -fdata-sections \
+ 	-nostdinc -isystem $(shell $(CC) -print-file-name=include) -isystem sysinc \
+ 	-Isrc -Isrc/hv \
+-	-fno-stack-protector -mstrict-align -march=armv8.2-a \
++	-fno-stack-protector -mstrict-align -march=armv8.4-a \
+ 	$(EXTRA_CFLAGS)
+ 
+ CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
+diff --git a/proxyclient/tools/t6050_linux.py b/proxyclient/tools/t6050_linux.py
+new file mode 100644
+index 0000000..3b0d1be
+--- /dev/null
++++ b/proxyclient/tools/t6050_linux.py
+@@ -0,0 +1,117 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Direct (non-hypervisor) Linux boot for t6050 bring-up.
++
++Stripped-down tools/linux.py: no cpufreq_init() (unsupported on t6050),
++no secondary CPU start (the bring-up DT has only the boot CPU), no u-boot.
++"""
++import sys, pathlib
++sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
++
++import argparse
++
++parser = argparse.ArgumentParser(description='t6050 direct Linux loader')
++parser.add_argument('kernel', type=pathlib.Path, help="Image.gz")
++parser.add_argument('dtb', type=pathlib.Path)
++parser.add_argument('initramfs', type=pathlib.Path)
++parser.add_argument('-b', '--bootargs', type=str, required=True)
++parser.add_argument('--hide', action='append', default=None, metavar='NODE',
++                    help="ADT node name to hide from m1n1 (renamed in place, same length)")
++args = parser.parse_args()
++
++# DAPF writes to these DARTs raise an SError on t6050 (Exclave-owned AOP/ISP)
++if args.hide is None:
++    args.hide = ["dart-aop", "dart-isp0"]
++
++from m1n1.setup import *
++
++
++def hide_adt_node(name):
++    """Rename an ADT node in m1n1's live ADT without changing its size.
++
++    m1n1 keeps pointers into the ADT, so the tree must not be rebuilt;
++    only the last character of the node's "name" property is changed.
++    """
++    adt = u.get_adt()
++    adt_base = (u.ba.devtree - u.ba.virt_base + u.ba.phys_base) & 0xffffffffffffffff
++    value = name.encode() + b"\0"
++    needle = b"name".ljust(32, b"\0") + len(value).to_bytes(4, "little") + value
++    off = adt.find(needle)
++    if off < 0 or adt.find(needle, off + 1) >= 0:
++        print(f"ADT: node {name} not found or not unique, leaving it")
++        return
++    pos = off + 36 + len(name) - 1
++    iface.writemem(adt_base + pos, b"X")
++    print(f"ADT: hid {name} -> {name[:-1]}X")
++
++
++for name in args.hide:
++    hide_adt_node(name)
++
++# Early framebuffer console (kernel patch kernel/patches/applefb_earlycon.py):
++# describe the iBoot framebuffer, skipping the rows under the camera notch.
++v = u.ba.video
++base, width, height, stride = int(v.base), int(v.width), int(v.height), int(v.stride)
++skip = 80
++applefb = f"applefb={base + skip * stride:x},{width},{height - skip},{stride}"
++args.bootargs = f"{applefb} earlycon=efifb {args.bootargs}"
++
++kernel_gz = args.kernel.read_bytes()
++dtb = bytearray(args.dtb.read_bytes())
++
++# MTP firmware segments: the DT carries placeholder physical addresses
++# 0xdead0000_0000000N in /reserved-memory; fill in the live ones from the ADT.
++import struct
++seg = u.adt["/arm-io/mtp"]._properties.get("segment-ranges", b"")
++for i in range(len(seg) // 32):
++    phys, iova, remap, size = struct.unpack_from("<QQQQ", seg, 32 * i)
++    needle = struct.pack(">Q", 0xdead000000000000 | i)
++    off = dtb.find(needle)
++    if off < 0 or dtb.find(needle, off + 1) >= 0:
++        print(f"MTP seg{i}: placeholder not found or not unique, leaving it")
++        continue
++    dtb[off:off + 8] = struct.pack(">Q", phys)
++    print(f"MTP seg{i}: phys {phys:#x} iova {iova:#x} size {size & 0xffffffff:#x}")
++if dtb.find(struct.pack(">I", 0xdead0000)) >= 0:
++    print("WARNING: unpatched MTP placeholder left in DTB")
++dtb = bytes(dtb)
++initramfs = args.initramfs.read_bytes()
++
++print(f'Setting boot args: "{args.bootargs}"')
++p.kboot_set_chosen("bootargs", args.bootargs)
++
++gz_addr = u.malloc(len(kernel_gz))
++print(f"Loading {len(kernel_gz)} bytes of Image.gz to {gz_addr:#x}...")
++iface.writemem(gz_addr, kernel_gz, True)
++
++dtb_addr = u.malloc(len(dtb))
++print(f"Loading DTB to {dtb_addr:#x}...")
++iface.writemem(dtb_addr, dtb)
++
++kernel_size = 512 * 1024 * 1024
++kernel_base = u.memalign(2 * 1024 * 1024, kernel_size)
++print(f"Kernel base: {kernel_base:#x}")
++
++initramfs_base = u.memalign(65536, len(initramfs))
++print(f"Loading {len(initramfs)} initramfs bytes to {initramfs_base:#x}...")
++iface.writemem(initramfs_base, initramfs, True)
++p.kboot_set_initrd(initramfs_base, len(initramfs))
++
++if p.kboot_prepare_dt(dtb_addr):
++    print("DT prepare failed")
++    sys.exit(1)
++print("DT prepared")
++
++iface.dev.timeout = 40
++print("Uncompressing kernel...")
++size = p.gzdec(gz_addr, len(kernel_gz), kernel_base, kernel_size)
++if size < 0:
++    raise Exception("Decompression error!")
++print(f"Kernel: {size} bytes")
++
++p.dc_cvau(kernel_base, size)
++p.ic_ivau(kernel_base, size)
++
++u.msr(DAIF, 0xc0)
++print("Booting Linux. From here on, output is on the MacBook screen.")
++p.kboot_boot(kernel_base)
+diff --git a/proxyclient/tools/t6050_probe.py b/proxyclient/tools/t6050_probe.py
+new file mode 100644
+index 0000000..a3aac0a
+--- /dev/null
++++ b/proxyclient/tools/t6050_probe.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""First contact with t6050 over the m1n1 proxy.
++
++Prints CPU identity registers and the boot ADT summary, and saves the raw ADT
++handed over by iBoot to adt-t6050.bin in the current directory.
++"""
++import sys, pathlib
++sys.path.append(str(pathlib.Path(__file__).resolve().parents[1]))
++
++from m1n1.setup import *
++
++midr = u.mrs(MIDR_EL1)
++mpidr = u.mrs(MPIDR_EL1)
++part = (midr >> 4) & 0xfff
++rev = (((midr >> 20) & 0xf) << 4) | (midr & 0xf)
++print(f"MIDR_EL1  = {midr:#018x} (part {part:#x}, rev {rev:#x})")
++print(f"MPIDR_EL1 = {mpidr:#018x}")
++try:
++    print(f"CurrentEL = {(u.mrs(CurrentEL) >> 2) & 3}")
++except Exception as e:
++    print(f"CurrentEL: n/a ({e})")
++
++adt = u.get_adt()
++pathlib.Path("adt-t6050.bin").write_bytes(adt)
++print(f"ADT: {len(adt)} bytes saved to adt-t6050.bin")
++
++chosen = u.adt["/chosen"]
++print("compatible:", u.adt.compatible)
++print("chip-id:   ", hex(chosen.chip_id))
++print("firmware:  ", chosen.firmware_version)
++print("RAM:       ", hex(u.ba.mem_size))
+diff --git a/src/dapf.c b/src/dapf.c
+index 13a0498..db46136 100644
+--- a/src/dapf.c
++++ b/src/dapf.c
+@@ -6,6 +6,7 @@
+ #include "malloc.h"
+ #include "memory.h"
+ #include "pmgr.h"
++#include "soc.h"
+ #include "string.h"
+ #include "utils.h"
+ 
+@@ -186,6 +187,13 @@ int dapf_init_all(void)
+             entry++;
+             continue;
+         }
++        /* t605x: these DAPFs belong to Exclave-owned blocks, writing them SErrors */
++        if ((chip_id == T6050 || chip_id == T6051) && (!strcmp(entry->path, "/arm-io/dart-aop") ||
++                                                       !strcmp(entry->path, "/arm-io/dart-isp0"))) {
++            printf("dapf: skipping %s on t605x\n", entry->path);
++            entry++;
++            continue;
++        }
+         if (dapf_init(entry->path, entry->index) < 0) {
+             ret = -1;
+         }
+diff --git a/src/kboot.c b/src/kboot.c
+index 9bb9548..c1bfa31 100644
+--- a/src/kboot.c
++++ b/src/kboot.c
+@@ -313,11 +313,45 @@ static int dt_set_chosen(void)
+     if (fdt_setprop(dt, node, "asahi,m1n1-stage2-version", m1n1_version, strlen(m1n1_version) + 1))
+         bail("FDT: couldn't set asahi,m1n1-stage2-version\n");
+ 
++    if (chip_id == T6050) {
++        /* j714c SMP bring-up: where iBoot's ADT is, for a read-only dump from Linux */
++        fdt64_t adt_reg[2] = {cpu_to_fdt64((u64)adt), cpu_to_fdt64(cur_boot_args.devtree_size)};
++
++        if (fdt_setprop(dt, node, "j714c,adt", adt_reg, sizeof(adt_reg)))
++            bail("FDT: couldn't set j714c,adt\n");
++    }
++
+     if (dt_set_rng_seed_sep(node)) {
+         if (dt_set_rng_seed_adt(node))
+             bail("FDT: couldn't set random seed");
+     }
+ 
++    if ((chip_id == T6050 || chip_id == T6051) && cur_boot_args.video.base) {
++        /*
++         * t605x bring-up: describe the notchless framebuffer for the
++         * applefb= + earlycon=efifb early console, unless already given.
++         */
++        const char *args = fdt_getprop(dt, node, "bootargs", NULL);
++        if (!args || !strstr(args, "applefb=")) {
++            u64 fb_base, fb_height;
++            char to_append[96];
++            int oldlen, newlen;
++            void *prop_data;
++
++            get_notchless_fb(&fb_base, &fb_height);
++            snprintf(to_append, sizeof(to_append), " applefb=%lx,%lu,%lu,%lu earlycon=efifb",
++                     fb_base, cur_boot_args.video.width, fb_height, cur_boot_args.video.stride);
++            printf("FDT: appending to bootargs:%s\n", to_append);
++
++            if (!fdt_get_property(dt, node, "bootargs", &oldlen) || oldlen < 1)
++                oldlen = 1;
++            newlen = oldlen + strlen(to_append);
++            if (fdt_setprop_placeholder(dt, node, "bootargs", newlen, &prop_data))
++                bail("FDT: failed to append to 'bootargs' property\n");
++            memcpy(prop_data + oldlen - 1, to_append, strlen(to_append) + 1);
++        }
++    }
++
+     if (!cpu_features->apple_sysregs_unlocked) {
+         /*
+          * M4 and later lose architectural state in WFI and WFIT. Add the
+@@ -612,6 +646,14 @@ static int dt_set_cpus(void)
+ 
+         u64 mpidr = smp_get_mpidr(cpu);
+ 
++        if (dt_mpidr != mpidr && (chip_id == T6050 || chip_id == T6051)) {
++            /* t605x bring-up: P-core MPIDRs not yet confirmed, trust the core itself */
++            printf("FDT: CPU %d MPIDR 0x%lx in DT, core reports 0x%lx: fixing reg\n", cpu,
++                   dt_mpidr, mpidr);
++            if (fdt_setprop_inplace_u64(dt, node, "reg", mpidr))
++                bail_cleanup("FDT: couldn't fix reg of CPU %d\n", cpu);
++            dt_mpidr = mpidr;
++        }
+         if (dt_mpidr != mpidr)
+             bail_cleanup("FDT: DT CPU %d MPIDR mismatch: 0x%lx != 0x%lx\n", cpu, dt_mpidr, mpidr);
+ 
+@@ -2893,6 +2935,10 @@ int kboot_prepare_dt(void *fdt)
+         return -1;
+     if (dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false, isp_iova_base()))
+         return -1;
++    /* t605x: MTP (keyboard/trackpad) keeps its OS log in DRAM, reserve all segments */
++    if ((chip_id == T6050 || chip_id == T6051) && fdt_get_alias(dt, "mtp") &&
++        dt_reserve_asc_firmware("/arm-io/mtp", NULL, "mtp", false, 0))
++        return -1;
+     if (dt_set_isp_fwdata())
+         return -1;
+     if (dt_set_pmgr())
+diff --git a/src/main.c b/src/main.c
+index d0fe508..2804e2d 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -22,6 +22,7 @@
+ #include "pmgr.h"
+ #include "sep.h"
+ #include "smp.h"
++#include "soc.h"
+ #include "string.h"
+ #include "tps6598x.h"
+ #include "uart.h"
+@@ -111,6 +112,35 @@ void run_actions(__maybe_unused u64 lp_sip0)
+ #endif
+ #endif
+ 
++#ifndef BRINGUP
++    if ((chip_id == T6050 || chip_id == T6051) && !usb_up) {
++        /* t605x bring-up: give a PC a short window to take over via the proxy */
++        usb_init();
++        usb_iodev_init();
++        usb_up = true;
++
++        printf("Waiting 5 s for a proxy connection (t605x)... ");
++        for (int i = 0; i < 500; i++) {
++            for (int j = 0; j < USB_IODEV_COUNT; j++) {
++                iodev_id_t iodev = IODEV_USB0 + j;
++
++                if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
++                    continue;
++
++                usb_iodev_vuart_setup(iodev);
++                iodev_handle_events(iodev);
++                if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
++                    printf(" Connected!\n");
++                    uartproxy_run(NULL);
++                    return;
++                }
++            }
++            mdelay(10);
++        }
++        printf(" none\n");
++    }
++#endif
++
+     printf("Checking for payloads...\n");
+ 
+     if (payload_run() == 0) {
+diff --git a/src/payload.c b/src/payload.c
+index 954be56..294566b 100644
+--- a/src/payload.c
++++ b/src/payload.c
+@@ -315,6 +315,8 @@ int payload_run(void)
+ 
+     if (kernel && fdt) {
+         cpufreq_init();
++        // t6050: started again to test the macOS 27.3 mBoot fix for raw boot objects
++        // (smp.c numbers the +0x4 mask bits linearly on t605x)
+         smp_start_secondaries();
+         mitigations_perform();
+         if (enable_tso) {
+diff --git a/src/smp.c b/src/smp.c
+index fa8b9d1..bfc2528 100644
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -190,7 +190,11 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
+ 
+     // Some kind of system level startup/status bit
+     // Without this, IRQs don't work
+-    write32(start_base + 0x4, 1 << (4 * cpu->cluster + cpu->core));
++    // t605x: 6 cores per cluster, the mask is numbered linearly by cpu-id
++    if (chip_id == T6050 || chip_id == T6051)
++        write32(start_base + 0x4, 1 << index);
++    else
++        write32(start_base + 0x4, 1 << (4 * cpu->cluster + cpu->core));
+ 
+     // Actually start the core
+     write32(start_base + 0x8 + 4 * cpu->cluster, 1 << cpu->core);
+diff --git a/src/smp_asm.h b/src/smp_asm.h
+index 2a93362..bb38536 100644
+--- a/src/smp_asm.h
++++ b/src/smp_asm.h
+@@ -3,7 +3,11 @@
+ #ifndef __SMP_ASM_H__
+ #define __SMP_ASM_H__
+ 
+-#define MAX_CPUS     32
++/*
++ * t6050 has 18 CPUs. 24 (not 32) keeps the raw m1n1 image at or below 0x4D0000
++ * bytes: larger raw boot objects are not started by iBoot on this machine.
++ */
++#define MAX_CPUS     24
+ #define MAX_EL3_CPUS 4
+ 
+ #define SECONDARY_STACK_SIZE 0x10000
+diff --git a/tools/t6050_patch.py b/tools/t6050_patch.py
+new file mode 100644
+index 0000000..99a75ae
+--- /dev/null
++++ b/tools/t6050_patch.py
+@@ -0,0 +1,133 @@
++#!/usr/bin/env python3
++"""Apply the t6050 (M5 Max, J714c) bring-up changes to this m1n1 tree.
++
++1. dapf: skip dart-aop / dart-isp0 on t605x (DAPF writes SError, Exclave-owned).
++2. kboot: reserve the MTP firmware segments (like DCP/SIO) via alias "mtp".
++3. kboot: on t605x append "applefb=... earlycon=efifb" for the early fb console.
++4. main: on t605x wait a few seconds for a USB proxy before booting a payload.
++Run from the m1n1 tree root. Idempotent; output is clang-formatted.
++"""
++import pathlib
++
++def patch(path, old, new, marker):
++    p = pathlib.Path(path)
++    s = p.read_text()
++    if marker in s:
++        print(f"{path}: already patched")
++        return
++    assert s.count(old) == 1, (path, old[:60])
++    p.write_text(s.replace(old, new))
++    print(f"{path}: patched")
++
++# 0. chip ids (T6050/T6051) for dapf.c and main.c, keeping includes sorted
++patch("src/dapf.c", '#include "pmgr.h"\n#include "string.h"\n',
++      '#include "pmgr.h"\n#include "soc.h"\n#include "string.h"\n', '#include "soc.h"')
++patch("src/main.c", '#include "smp.h"\n#include "string.h"\n',
++      '#include "smp.h"\n#include "soc.h"\n#include "string.h"\n', '#include "soc.h"')
++
++# 0b. smaller .bss: iBoot does not start raw images larger than 0x4D0000 here
++patch("src/smp_asm.h", "#define MAX_CPUS     32\n",
++      "/*\n * t6050 has 18 CPUs. 24 (not 32) keeps the raw m1n1 image at or below 0x4D0000\n"
++      " * bytes: larger raw boot objects are not started by iBoot on this machine.\n */\n"
++      "#define MAX_CPUS     24\n", "#define MAX_CPUS     24")
++
++# 1. DAPF
++patch("src/dapf.c",
++"""    while (entry->path != NULL) {
++        if (adt_path_offset(adt, entry->path) < 0) {
++            entry++;
++            continue;
++        }""",
++"""    while (entry->path != NULL) {
++        if (adt_path_offset(adt, entry->path) < 0) {
++            entry++;
++            continue;
++        }
++        /* t605x: these DAPFs belong to Exclave-owned blocks, writing them SErrors */
++        if ((chip_id == T6050 || chip_id == T6051) && (!strcmp(entry->path, "/arm-io/dart-aop") ||
++                                                       !strcmp(entry->path, "/arm-io/dart-isp0"))) {
++            printf("dapf: skipping %s on t605x\\n", entry->path);
++            entry++;
++            continue;
++        }""", "skipping %s on t605x")
++
++# 2 + 3. kboot
++patch("src/kboot.c",
++"""    if (!cpu_features->apple_sysregs_unlocked) {
++        /*
++         * M4 and later lose architectural state in WFI and WFIT. Add the""",
++"""    if ((chip_id == T6050 || chip_id == T6051) && cur_boot_args.video.base) {
++        /*
++         * t605x bring-up: describe the notchless framebuffer for the
++         * applefb= + earlycon=efifb early console, unless already given.
++         */
++        const char *args = fdt_getprop(dt, node, "bootargs", NULL);
++        if (!args || !strstr(args, "applefb=")) {
++            u64 fb_base, fb_height;
++            char to_append[96];
++            int oldlen, newlen;
++            void *prop_data;
++
++            get_notchless_fb(&fb_base, &fb_height);
++            snprintf(to_append, sizeof(to_append), " applefb=%lx,%lu,%lu,%lu earlycon=efifb",
++                     fb_base, cur_boot_args.video.width, fb_height, cur_boot_args.video.stride);
++            printf("FDT: appending to bootargs:%s\\n", to_append);
++
++            if (!fdt_get_property(dt, node, "bootargs", &oldlen) || oldlen < 1)
++                oldlen = 1;
++            newlen = oldlen + strlen(to_append);
++            if (fdt_setprop_placeholder(dt, node, "bootargs", newlen, &prop_data))
++                bail("FDT: failed to append to 'bootargs' property\\n");
++            memcpy(prop_data + oldlen - 1, to_append, strlen(to_append) + 1);
++        }
++    }
++
++    if (!cpu_features->apple_sysregs_unlocked) {
++        /*
++         * M4 and later lose architectural state in WFI and WFIT. Add the""", "t605x bring-up: describe the notchless")
++
++patch("src/kboot.c",
++"""    if (dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false, isp_iova_base()))
++        return -1;""",
++"""    if (dt_reserve_asc_firmware("/arm-io/isp", "/arm-io/isp0", "isp", false, isp_iova_base()))
++        return -1;
++    /* t605x: MTP (keyboard/trackpad) keeps its OS log in DRAM, reserve all segments */
++    if ((chip_id == T6050 || chip_id == T6051) && fdt_get_alias(dt, "mtp") &&
++        dt_reserve_asc_firmware("/arm-io/mtp", NULL, "mtp", false, 0))
++        return -1;""", "MTP (keyboard/trackpad) keeps its OS log")
++
++# 4. proxy window before payload
++patch("src/main.c",
++"""    printf("Checking for payloads...\\n");
++""",
++"""#ifndef BRINGUP
++    if ((chip_id == T6050 || chip_id == T6051) && !usb_up) {
++        /* t605x bring-up: give a PC a short window to take over via the proxy */
++        usb_init();
++        usb_iodev_init();
++        usb_up = true;
++
++        printf("Waiting 5 s for a proxy connection (t605x)... ");
++        for (int i = 0; i < 500; i++) {
++            for (int j = 0; j < USB_IODEV_COUNT; j++) {
++                iodev_id_t iodev = IODEV_USB0 + j;
++
++                if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
++                    continue;
++
++                usb_iodev_vuart_setup(iodev);
++                iodev_handle_events(iodev);
++                if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
++                    printf(" Connected!\\n");
++                    uartproxy_run(NULL);
++                    return;
++                }
++            }
++            mdelay(10);
++        }
++        printf(" none\\n");
++    }
++#endif
++
++    printf("Checking for payloads...\\n");
++""", "Waiting 5 s for a proxy connection (t605x)")

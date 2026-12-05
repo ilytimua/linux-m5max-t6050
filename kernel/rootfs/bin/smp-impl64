@@ -1,0 +1,39 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): 64-bit reads of the core implementation block
+# beyond +0x90 (32-bit reads there hung; CPM needed 64-bit access too) for the
+# running cpu0 and waiting cpu1 / cpu14, and of the cluster ACC blocks.
+# Full dump goes to /root/impl64.txt (synced after every chunk); the console shows
+# progress and, at the end, only the offsets where cpu1/cpu14 differ from cpu0.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+OUT=/root/impl64.txt
+: > $OUT
+
+# dump TAG BASE START END: 64-bit words, 8 per request
+dump() {
+    off=$(($3)); end=$(($4))
+    while [ $off -lt $end ]; do
+        a=$(printf '0x%x' $(($2 + off)))
+        printf '>> %s %s\r' $1 $a
+        echo "q $a 8" > $M || { echo "read refused at $a"; return; }
+        sed "s/^/$1 +$(printf '%x' $off) /" $M >> $OUT
+        sync
+        off=$((off + 64))
+    done
+    echo ">> $1 done            "
+}
+
+dump cpu0  0x210050000 0x80 0x400
+dump cpu1  0x210150000 0x80 0x400
+dump cpu14 0x212250000 0x80 0x400
+echo "--- cores: offsets where cpu1 / cpu14 differ from cpu0"
+awk '{ v[$1, $2] = $4; k[$2] = 1 }
+     END { for (o in k) if (v["cpu1", o] != v["cpu0", o] || v["cpu14", o] != v["cpu0", o])
+               printf "%s cpu0 %s cpu1 %s cpu14 %s\n", o, v["cpu0", o], v["cpu1", o], v["cpu14", o] }' $OUT | sort
+dump acc0 0x210f00000 0x0 0x200
+dump acc2 0x212f00000 0x0 0x200
+echo "--- ACC cluster 0 vs 2 (non-zero)"
+grep -E "^acc" $OUT | grep -v " 0000000000000000$" | head -40
+echo "=== done (full dump: $OUT)"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run safe +0x20 cpufreq-probe and gpu-probe (run as: j pr)
+sh /mnt/esp/j714c/cf
+rc1=$?
+sh /mnt/esp/j714c/gp "$@"
+rc2=$?
+[ "$rc1" -ne 0 ] && exit "$rc1"
+exit "$rc2"

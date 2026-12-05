@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only G17X UAT / SAPT / MMU MMIO and firmware carveout inspector for t6050.
+
+Powers on 0x168 AFR -> 0x16a GFX, reads UAT config (0x2300d08000..0x2300d08030),
+SAPT error registers (0x2300d24044..0x2300d24054), and MMU fault registers
+(0x230000d8c0, 0x230000d8c8), powers GFX -> AFR back off, and peeks at the
+pre-allocated crashlog buffers and ASC __TEXT carveouts via /dev/mem.
+"""
+import argparse
+import ctypes
+import errno
+import os
+import sys
+import time
+
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+ADDR_GPX = 0x2300E80000  # 0x167 GPX
+ADDR_AFR = 0x2300E80100  # 0x168 AFR
+ADDR_GFX = 0x2300E80110  # 0x16a GFX
+
+UAT_BASE = 0x2300D08000
+UAT_REGS = [
+    (0x00, "UAT_EN"),
+    (0x04, "UAT_04"),
+    (0x08, "UAT_08"),
+    (0x0C, "UAT_0c"),
+    (0x10, "UAT_10"),
+    (0x14, "UAT_TCR0"),
+    (0x18, "UAT_TCR1"),
+    (0x1C, "UAT_1c"),
+    (0x20, "UAT_20"),
+    (0x24, "UAT_24"),
+    (0x28, "UAT_28"),
+    (0x2C, "TTBAT_PFN"),
+    (0x30, "TLB_INV"),
+]
+
+SAPT_BASE = 0x2300D24044
+SAPT_REGS = [
+    (0x00, "SAPT_ERR"),
+    (0x04, "SAPT_AXI"),
+    (0x0C, "SAPT_ALO"),
+    (0x10, "SAPT_AHI"),
+]
+
+MMU_FAULT_REGS = [
+    (0x230000D8C0, "MMU_FSTS"),
+    (0x230000D8C8, "MMU_FADR"),
+]
+
+CRASHLOGS = [
+    ("gfx ", 0x1000286C000, 0x8000),
+    ("gfx1", 0x10002928000, 0x8000),
+]
+
+TEXT_SEGS = [
+    ("gfx ", 0x10001014000),
+    ("gfx1", 0x10001060000),
+]
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True, to_console=True, to_file=True):
+        text = f"{msg}{end}"
+        if to_console:
+            sys.stdout.write(text)
+            if flush:
+                sys.stdout.flush()
+        if to_file and self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DevMemRW:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def _mmap_rw(self, addr, width, write_val=None):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + width > self.page_size:
+            raise ValueError(f"unaligned {width * 8}-bit access across page boundary: {addr:#x}")
+        prot = PROT_READ if write_val is None else (PROT_READ | PROT_WRITE)
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, prot, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            ctype = ctypes.c_uint32 if width == 4 else ctypes.c_uint64
+            if write_val is None:
+                return ctype.from_address(ptr + page_off).value
+            ctype.from_address(ptr + page_off).value = write_val
+            return None
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+    def read32(self, addr):
+        return self._mmap_rw(addr, 4)
+
+    def write32(self, addr, val):
+        self._mmap_rw(addr, 4, val & 0xFFFFFFFF)
+
+    def read64(self, addr):
+        return self._mmap_rw(addr, 8)
+
+    def read_page_bytes(self, page_addr):
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ, MAP_SHARED, self.fd, page_addr)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            return ctypes.string_at(ptr, self.page_size)
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+
+def set_pmgr_state(devmem, log, name, addr, target, clear_reset=False, timeout_s=0.1):
+    log.write(f"  {name:9s} @ {addr:#012x} -> {target:#x}: ", end="", flush=True)
+    cur = devmem.read32(addr)
+    if clear_reset:
+        new_val = (cur & ~((1 << 31) | 0xF)) | (target & 0xF)
+    else:
+        new_val = (cur & ~0xF) | (target & 0xF)
+    devmem.write32(addr, new_val)
+
+    deadline = time.monotonic() + timeout_s
+    val = devmem.read32(addr)
+    while ((val >> 4) & 0xF) != (target & 0xF) and time.monotonic() < deadline:
+        time.sleep(0.001)
+        val = devmem.read32(addr)
+    ok = ((val >> 4) & 0xF) == (target & 0xF)
+    log.write(f"{val:#010x} (act={(val >> 4) & 0xf:#x} rst={(val >> 31) & 1}) -> {'OK' if ok else 'TIMEOUT'}")
+    return ok
+
+
+def read_reg32_logged(devmem, log, label, addr, extra_fn=None):
+    log.write(f"  {label:9s} @ {addr:#012x}: ", end="", flush=True)
+    try:
+        val = devmem.read32(addr)
+    except OSError as e:
+        log.write(f"ERR {errno.errorcode.get(e.errno, e.errno)}")
+        return None
+    suffix = extra_fn(val) if extra_fn else ""
+    log.write(f"{val:#010x}{suffix}")
+    return val
+
+
+def read_reg64_logged(devmem, log, label, addr):
+    log.write(f"  {label:9s} @ {addr:#012x}: ", end="", flush=True)
+    try:
+        val = devmem.read64(addr)
+    except OSError as e:
+        log.write(f"ERR {errno.errorcode.get(e.errno, e.errno)}")
+        return None
+    log.write(f"{val:#018x}")
+    return val
+
+
+def extract_ascii_runs(buf, min_len=6, max_chars=52):
+    runs = []
+    cur = []
+    for b in buf:
+        if 0x20 <= b <= 0x7E:
+            cur.append(chr(b))
+        else:
+            if len(cur) >= min_len:
+                runs.append("".join(cur))
+            cur = []
+    if len(cur) >= min_len:
+        runs.append("".join(cur))
+    if not runs:
+        return ""
+    joined = " | ".join(runs)
+    if len(joined) > max_chars:
+        return joined[: max_chars - 3] + "..."
+    return joined
+
+
+def peek_crashlog(devmem, log, tag, base, size):
+    ps = devmem.page_size
+    nz = []
+    raw_chunks = []
+    try:
+        for off in range(0, size, ps):
+            page = devmem.read_page_bytes(base + off)
+            raw_chunks.append(page)
+            words = (ctypes.c_uint64 * (ps // 8)).from_buffer_copy(page)
+            for idx, val in enumerate(words):
+                if val != 0:
+                    nz.append((off + idx * 8, val))
+    except OSError as e:
+        log.write(f"  {tag} clog @ {base:#x}: ERR {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return
+
+    summary = ", ".join(f"+{o:#x}={v:#x}" for o, v in nz[:2])
+    log.write(
+        f"  {tag} clog @ {base:#x}: nz={len(nz)}/{size // 8}" + (f" | {summary}" if summary else ""),
+        to_console=True,
+        to_file=False,
+    )
+    log.write(f"  {tag} crashlog @ {base:#x} (+{size:#x}): nz_u64={len(nz)}/{size // 8}", to_console=False, to_file=True)
+    for o, v in nz[:16]:
+        log.write(f"    +{o:#06x}: {v:#018x}", to_console=False, to_file=True)
+
+    if nz:
+        ascii_con = extract_ascii_runs(b"".join(raw_chunks), min_len=6, max_chars=56)
+        if ascii_con:
+            log.write(f"    ascii: {ascii_con}", to_console=True, to_file=False)
+        ascii_file = extract_ascii_runs(b"".join(raw_chunks), min_len=5, max_chars=240)
+        if ascii_file:
+            log.write(f"    ascii: {ascii_file}", to_console=False, to_file=True)
+
+
+def peek_text(devmem, log, tag, base):
+    try:
+        page = devmem.read_page_bytes(base)
+        words = (ctypes.c_uint64 * 4).from_buffer_copy(page[:32])
+        w = [words[i] for i in range(4)]
+    except OSError as e:
+        log.write(f"  {tag} __TEXT @ {base:#x}: ERR {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return
+    log.write(
+        f"  {tag} text @ {base:#x}: w0={w[0]:#018x} w1={w[1]:#018x}",
+        to_console=True,
+        to_file=False,
+    )
+    log.write(
+        f"  {tag} __TEXT @ {base:#x}: w0={w[0]:#018x} w1={w[1]:#018x} w2={w[2]:#018x} w3={w[3]:#018x}",
+        to_console=False,
+        to_file=True,
+    )
+
+
+def run_probe(log):
+    try:
+        devmem = DevMemRW()
+    except OSError as e:
+        log.write(f"ERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return 1
+
+    afr_on = False
+    gfx_on = False
+    try:
+        log.write("=== 1. Power ON 0x168 AFR -> 0x16a GFX ===")
+        log.write(f"  0x167 GPX @ {ADDR_GPX:#012x}: ", end="", flush=True)
+        gpx = devmem.read32(ADDR_GPX)
+        log.write(f"{gpx:#010x} (act={(gpx >> 4) & 0xf:#x})")
+        afr_on = set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0xF, clear_reset=True)
+        if not afr_on:
+            return 1
+        gfx_on = set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0xF, clear_reset=True)
+        if not gfx_on:
+            return 1
+
+        log.write("=== 2. G17 UAT MMIO (0x2300d08000) ===")
+        for off, label in UAT_REGS:
+            extra = (lambda v: f" (pa={v << 14:#x})") if off == 0x2C else None
+            read_reg32_logged(devmem, log, label, UAT_BASE + off, extra_fn=extra)
+
+        log.write("=== 3. SAPT ERR (0x2300d24044) & MMU FAULT ===")
+        for off, label in SAPT_REGS:
+            read_reg32_logged(devmem, log, label, SAPT_BASE + off)
+        for addr, label in MMU_FAULT_REGS:
+            read_reg64_logged(devmem, log, label, addr)
+    finally:
+        log.write("=== 4. Power OFF 0x16a GFX -> 0x168 AFR ===")
+        if gfx_on:
+            try:
+                set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x16a GFX power-off ERROR: {e}")
+        if afr_on:
+            try:
+                set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x168 AFR power-off ERROR: {e}")
+
+    try:
+        log.write("=== 5. Mem Peek (CRASHLOG / __TEXT) ===")
+        for tag, base, size in CRASHLOGS:
+            peek_crashlog(devmem, log, tag, base, size)
+        for tag, base in TEXT_SEGS:
+            peek_text(devmem, log, tag, base)
+    finally:
+        devmem.close()
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read-only G17X UAT/SAPT/MMU MMIO & firmware carveout inspector")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print("This probe reads /dev/mem and must be run as root.", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

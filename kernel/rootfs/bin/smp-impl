@@ -1,0 +1,20 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): first 0x90 bytes (+0x90 hangs) of cpu-impl-reg of the running
+# cpu0 and of waiting cores (cpu1 = same cluster, cpu6, cpu14), in 16-byte steps, to
+# find per-core state bits. Prints the address before each read (a hang shows where).
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+
+for base in 0x210150000 0x211050000 0x212250000 0x210050000; do
+    echo "=== cpu-impl $base"
+    off=0
+    while [ $off -lt 144 ]; do
+        a=$(printf '0x%x' $((base + off)))
+        printf '>> %s ' $a
+        echo "r $a 4" > $M && cut -d: -f2 $M
+        off=$((off + 16))
+    done
+done
+echo "=== done"

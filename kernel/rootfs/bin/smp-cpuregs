@@ -1,0 +1,23 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): per-core cpu-impl-reg (RVBAR at +0x0) and
+# per-cluster acc/cpm-impl-reg, from the ADT /cpus nodes.
+# Prints the address before each read: if the Mac hangs, the last line tells where.
+# Order: the running core first, then the waiting cores, the ACC/CPM blocks last.
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M (kernel without j714c-mmio?)"; exit 1; }
+
+rd() { echo ">> $1 x$2"; echo "r $1 $2" > $M && cat $M; }
+
+# cluster c (0 = MCPU0, 1 = MCPU1, 2 = PCPU), core k: cpu-impl-reg 0x21ck50000
+for c in 0 1 2; do
+    echo "=== cluster $c cores"
+    for k in 0 1 2 3 4 5; do
+        rd 0x21${c}${k}50000 4   # RVBAR lo/hi, +0x8, +0xc
+    done
+done
+for c in 0 1 2; do
+    echo "=== cluster $c acc/cpm"
+    rd 0x21${c}e40000 8     # cpm-impl-reg
+    rd 0x21${c}f00000 8     # acc-impl-reg
+done

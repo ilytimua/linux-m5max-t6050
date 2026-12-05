@@ -1,0 +1,8 @@
+#!/bin/sh
+# Safe PMGR GPU power-on + ASC read + power-off probe (run as: j gp-on)
+OUT=/root/gpu-power-probe.log
+python3 /mnt/esp/j714c/gpu-power-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

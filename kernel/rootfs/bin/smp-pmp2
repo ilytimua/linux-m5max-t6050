@@ -1,0 +1,41 @@
+#!/bin/sh
+# SMP bring-up experiment 12: the PMP coprocessor is halted in raw boot mode
+# (ASC CPU control 0x284e00044 = 0, while SMC runs with 0x10). macOS ApplePMP starts it.
+# 1) read its IORVBAR (64-bit, 0x284850000, bit 0 = locked) - did iBoot set it?
+# 2) set the run bit, check that the firmware posts a message (I2A mailbox not empty)
+# 3) try a core start (cpu14) with the reset-vector stub.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo ">> $1"; echo "r $1 1" > $M && cat $M; }
+rq() { echo ">> read64 $1"; echo "q $1 1" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+rq 0x284850000
+rd 0x284e00044
+echo "q 0x284850000 1" > $M; v=$(cut -d' ' -f2 $M)
+if [ $(( 0x$v & ~1 )) = 0 ]; then echo "IORVBAR not set by iBoot, stop"; exit 0; fi
+
+echo "=== start PMP (run bit)"
+wr 0x284e00044 0x10
+sleep 1
+rd 0x284e00044
+rd 0x284e08000
+rd 0x284e08110
+rd 0x284e08114
+echo "    (I2A 0x284e08114: bit 17 clear = PMP posted a message)"
+
+echo "=== start cpu14"
+wr 0x280688004 0x4000
+wr 0x280688010 0x4
+show
+sleep 1
+show
+rd 0x212250018
+echo "=== done"

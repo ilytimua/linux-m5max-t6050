@@ -1,0 +1,44 @@
+#!/bin/sh
+# SMP bring-up experiment 16. smp-try15: woken cores do not run the code at RVBAR
+# (an MMIO store from there never arrived). cpu-impl +0x18 is 3 on every waiting core
+# and 0 on the running cpu0; smp-try6 found it read-only, but it wrote 32 bits, and
+# waiting cores' cpu-impl turned out to accept only 64-bit accesses. Now: 64-bit
+# write of 0 to +0x18, before (cpu6) and after (cpu12) waking the core. The code at
+# RVBAR is the MMIO marker from smp-try15: it clears bit 17 (0x20000) of the W1C start
+# mask 0x280688004, so a cleared bit 17 means a core ran our code.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+st() { echo "q $1 1" > $M && cut -d' ' -f2 $M; }
+wq() { echo ">> write64 $1 = $2"; echo "Q $1 $2" > $M && cat $M; }
+ctl() { echo "$1" > $S && cat $S; }
+wr() { echo "w $1 $2" > $M && cat $M; }
+mask() { echo "r 0x280688004 1" > $M && cut -d' ' -f2 $M; }
+
+ctl stub | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+off=0
+for w in d2800081 f2b00d01 f2c00041 52a00042 b9000022 d5033f9f 14000000; do
+    ctl "poke $(printf '%x' $off) $w" > /dev/null || { echo "poke failed (old kernel?)"; exit 1; }
+    off=$((off + 4))
+done
+echo "mask $(mask)  +0x18: cpu0 $(st 0x210050018) cpu6 $(st 0x211050018) cpu12 $(st 0x212050018)"
+
+echo "=== cpu6: +0x18 = 0 (64-bit), then wake"
+wq 0x211050018 0
+wr 0x280688004 0x40 > /dev/null; wr 0x28068800c 0x1
+sleep 0.5
+echo "mask $(mask)  cpu6 +0x18 $(st 0x211050018) state $(st 0x211050100)"
+
+echo "=== cpu12: wake, then +0x18 = 0 (64-bit)"
+wr 0x280688004 0x1000 > /dev/null; wr 0x280688010 0x1
+sleep 0.5
+echo "mask $(mask)  cpu12 state $(st 0x212050100)"
+wq 0x212050018 0
+sleep 0.5
+echo "mask $(mask)  cpu12 +0x18 $(st 0x212050018) state $(st 0x212050100)"
+echo "(mask without 0x20000 -> a core ran the code at RVBAR)"
+echo "=== done"

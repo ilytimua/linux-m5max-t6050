@@ -1,0 +1,16 @@
+#!/bin/sh
+# USB-C report: SPMI buses, USB-PD port controllers (sn201202x), Type-C ports.
+echo "--- kernel log: SPMI, USB-PD, Type-C"
+dmesg | grep -iE "spmi|tps6598x|sn2012|typec|usb-pd|tipd" | tail -25
+echo "--- Type-C ports"
+for p in /sys/class/typec/port[0-9]; do
+    [ -e "$p" ] || { echo "no Type-C ports registered"; break; }
+    n=${p##*/}
+    echo "$n: data_role=[$(cat $p/data_role 2>/dev/null)] power_role=[$(cat $p/power_role 2>/dev/null)]"
+    for q in "$p"/"$n"-partner; do
+        [ -e "$q" ] && echo "  partner connected: $(cat $q/type 2>/dev/null) usb_pd=$(cat $q/supports_usb_power_delivery 2>/dev/null)"
+    done
+done
+echo "--- USB devices / network interfaces"
+ls /sys/bus/usb/devices 2>/dev/null || echo "(no USB bus yet)"
+ls /sys/class/net

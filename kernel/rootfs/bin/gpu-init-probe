@@ -1,0 +1,2455 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""G17 UAT page-table + dual-ASC ep 0x20 InitData + Barrier Ack + DC_Init + TX CL_0 probe v48 for t6050.
+
+Boots both gfx-asc and gfx1-asc through RTKit HELLO/EPMAP/START_EP(1,32,33)
+first without touching gfx-shared-region, inspects pg00/pg16 to confirm L1[2]
+linkage to gfx-shared-l2-region (0x108fff24000), allocates 805 mlock-pinned
+16 KiB RAM pages (12.58 MiB) via mmap + /proc/self/pagemap with guard pages for
+InitData (+0xb0/+0xb8/+0xc0 256 KiB each + inter-ASC sync cross-pointers),
+regionA, per-ASC regionB (G17 32-byte 4-pointer TX CmdQueue/DevCtrl descriptors
+at +0x020..+0x1bf + 16-byte RX pairs + SUB200 FWLog control +0x00=0x7ff/+0x04=1
++ sub-struct FWVAs + REG_B_GFX1 +0x481), shared regionC (+0x6a = 3 log level,
++0x00 = 0xffffffff ktrace enabled by default), per-ASC fw_status, HWDATA_0
+(+0x28/+0x30, +0xfa0/+0xfa8), 256 KiB BUF_86 (optional --kick-86), 144 KiB
+CMDQ_CL (Compute CL_0 32 KiB CommandQueueInfo + WorkCommandCP + MicroSequence),
+and 60-entry HWDATA_0 io_mappings (+0x640..+0xf9f) mapped as 60 isolated 16 MiB
+virtual windows via L2[1..30] (mirrored into +32 GiB alias L2[1024..1054];
+shadowing real sgx ID/core-mask values into slots 31/40 by default, with opt-in
+--real-mmio mapping all 13 static sgx/sapt slots via PTE_FW_MMIO and
+--mmio-slots for bisection), releases the dual-ASC barrier via ep 0x21
+(0x0089000000000000), submits DC_Init sequentially (GFX 0x15 -> GFX1 0x2a ->
+GFX 0x3c -> post-0x3c GFX1 doorbell), probes 24-byte (0x18) TX CL_0 slots
+(CMDQ_CL at +0x08 and type=2 at +0x10, stopping on first CMDQ_CL write),
+summarizes per-slot IOMAP_DUMMY/IOMAP_SINK hit counts + one sample per touched
+slot, RX states, and FWLog ring ASCII. v38 also copies the GFX firmware image
+(VA 0xfffffc0000000000.., via its private TTBR1) to /root/gfx-fw.bin for offline
+disassembly. v39 submits only a clean compute WorkCommand (tag 3) and dumps the
+same image again after INIT + commands (/root/gfx-fw-post.bin), printing the
+firmware globals that the command execution path uses. v40 fills the four GPU
+event-ring descriptors at HWDATA_0+0x2740 (rings in EVRING) and, instead of a
+compute command, submits a tag-15 WorkCommand that registers hardware queue
+slot HWQ_SLOT (ring in HWQ) without ringing it (no tag 14), and snapshots
+read-only AGX registers (sgx+0x21000..) before and after. v41 fixes tag 15
+(u64 +0x3e = -1: no context binding through the +0x36 pointer, which crashed
+v40) and then rings the slot with a tag-14 WorkCommand (n = --hwq-kick, default 1)
+over the still-zeroed HWQ ring, to see what the GPU and firmware do with it.
+v42 follows the macOS driver (AGXG17X: AGXCommandDescriptor::
+initKSMKickQueueConfigUpdateCommand, KSMKickQueue::encodeNOPKickEntry/addKicks):
+tag 15 with a = 0, +0x10 = the ring as the firmware sees it, +0x46 = -1,
++0x76/+0x7e = -1; HWQ grows to 8 pages (256 entries of 0x200 B) and entry 0
+holds a NOP kick (type 2) before tag 14 rings it (--hwq-entry zero = old v41).
+v43 keeps v42 and adds an AGX register time series (sgx+0x21000.., incl. the
+per-queue +0x21018 and +0x211e8/+0x211f0): after tag 15, 20 ms after the tag-14
+doorbell and at the tag-14 check (~0.25 s), each logged as a diff to the previous.
+v44: with --real-mmio, also maps the power/DVFM io_mappings slots that v43 found
+the firmware writing into RAM dummies, at the physical addresses the macOS kext
+(AGX·PI_300·X·A0·Accelerator(X)::configureDevice) gives them: 20 AFRRegs
+(sgx+0x3000000, 8 x 0x40000 at stride 0x200000), 23 AFR DVFM Regs (sgx+0xf00000,
+0x10000), 24 MGPU DVFM Regs (sgx+0xec0000, 4 x 0x10000), 46
+ThrottleStatisticCounterRegs (sgx+0xe33800, 0x49c). Slots 0 (AICSWIntRegs) and
+11 (PushTelemetryDashboardConfigRegs) stay dummies. --no-power-mmio = v43;
+--power-peek reads the touched registers from Linux after the run.
+v45: v44 crashed GFX1 with an SError on AFRRegs+0x50010 (PA 0x2303050010, between
+the kext's AFR instances 0 and 1). Slot 20 now maps only AFR instance 0 (0x40000)
+real; window pages 16..47 of slots 20 and 24 are each backed by their own RAM page
+(IOMAP_HI, 64 pages) so the log shows the exact window offset of every firmware
+access beyond the real part.
+v46: v45 showed slot 20 written at every 0x10000 (+0x0/+0x10/+0x118) past +0xbffff
+and slot 24 written (1 at +0x4000) every 0x40000. To count the instances, the
+per-page RAM now covers 256 window pages per slot: slot 20 +0x40000..+0x43ffff,
+slot 24 +0x10000..+0x40ffff (slot 24 real part shrinks to its first 0x10000).
+v47: v46 counted slot 20 = 16 blocks of 0x10000 (+0x0..+0xf0000) and slot 24 = 4
+instances, and showed that the firmware's instance stride is the io_mappings size
+field (+0x10): slot 24 was written at +0x4000 every 0x40000 with size 0x40000 and
+every 0x10000 with size 0x10000. So both slots are now laid out the firmware's way:
+slot 20 = 4 AFR instances of 0x40000 packed (window i*0x40000 -> sgx+0x3000000 +
+i*0x200000, as in the kext for 4 AFRs), size field 0x40000; slot 24 = 4 MGPU DVFM
+instances (sgx+0xec0000, contiguous 0x40000), size field 0x10000. Per-page RAM
+(IOMAP_HI) moves behind them: slot 20 +0x100000.., slot 24 +0x40000.. (64 pages each).
+v48: the macOS kext (AGX·PI_300·X·A0·KSMKickQueue::addKicks/configureHardware) wraps every
+KSM register access in G17::AGXArmFenderChinook::disableDynamicFenderGating (sgx+0xd06030
+|= 4) / enableDynamicFenderGating (&= ~6), and AGXArmFirmware::isGPUCorePowerEnabled checks
+the GPC performance state sgx+0xe01000 & 0xf. The AGX snapshots now include these Fender
+registers (u32: +0xd06030, +0xe01000, +0xe01010, +0xe01014), and before the tag-14 doorbell
+the probe sets bit 2 of sgx+0xd06030 like the driver (kept set; --no-fender-hold = v47).
+"""
+import argparse
+import ctypes
+import errno
+import hashlib
+import mmap
+import os
+import struct
+import sys
+import time
+
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+ADDR_GPX = 0x2300E80000  # 0x167 GPX
+ADDR_AFR = 0x2300E80100  # 0x168 AFR
+ADDR_GFX = 0x2300E80110  # 0x16a GFX
+
+ASC_CPU_CONTROL = 0x0044
+ASC_CPU_STATUS = 0x0048
+ASC_CPU_CONTROL_START = 0x10
+
+ASC_MBOX_A2I_CONTROL = 0x8110
+ASC_MBOX_I2A_CONTROL = 0x8114
+ASC_MBOX_A2I_SEND0 = 0x8800
+ASC_MBOX_A2I_SEND1 = 0x8808
+ASC_MBOX_I2A_RECV0 = 0x8830
+ASC_MBOX_I2A_RECV1 = 0x8838
+
+ASC_MBOX_CONTROL_FULL = 1 << 16
+ASC_MBOX_CONTROL_EMPTY = 1 << 17
+
+RTKIT_MGMT_HELLO = 1
+RTKIT_MGMT_HELLO_ACK = 2
+RTKIT_MGMT_START_EP = 5
+RTKIT_MGMT_IOP_PWR_STATE = 6
+RTKIT_MGMT_IOP_PWR_STATE_ACK = 7
+RTKIT_MGMT_EPMAP = 8
+RTKIT_MGMT_EPMAP_REPLY = 8
+RTKIT_MGMT_AP_PWR_STATE = 0xB
+RTKIT_PWR_ON = 0x20
+
+MGMT_NAMES = {
+    1: "HELLO",
+    2: "HELLO_ACK",
+    5: "START_EP",
+    6: "IOP_PWR_STATE",
+    7: "IOP_PWR_STATE_ACK",
+    8: "EPMAP",
+    0xB: "AP_PWR_STATE",
+}
+
+ASCS = [
+    ("GFX", "gfx-asc", 0x2302600000, 0x2302050000, 0x1000286C000, 0x10001014000, 0x4C000),
+    ("GFX1", "gfx1-asc", 0x2302E00000, 0x2302850000, 0x10002928000, 0x10001060000, 0x54000),
+]
+
+UAT_TLB_INV = 0x2300D08030
+SAPT_ERR = 0x2300D24044
+SAPT_AXI = 0x2300D24048
+SAPT_ALO = 0x2300D24050
+SAPT_AHI = 0x2300D24054
+MMU_FSTS = 0x230000D8C0
+MMU_FADR = 0x230000D8C8
+
+TTBAT_PA = 0x108FFFA8000
+HANDOFF_PA = 0x108FFF20000
+SHARED_L2_PA = 0x108FFF24000
+SHARED_REGION_PA = 0x108FFF28000
+SHARED_REGION_PAGES = 32  # 0x80000 / 0x4000: pg00..pg15 GFX, pg16..pg31 GFX1
+
+# OS=1, UXN=1, PXN=0, AF=1, SH=3 (Inner), AP=1, AttrIndex=2 (Shared), TYPE=1, VALID=1
+PTE_FW_RW = 0x00C000000000074B
+# OS=1, UXN=1, PXN=0, AF=1, SH=3 (Inner), AP=1, AttrIndex=1 (Device nGnRnE), TYPE=1, VALID=1
+PTE_FW_MMIO = 0x00C0000000000747
+SGX_ID_PA = 0x2300D04000
+SGX_COREMASK_PA = 0x2300E00000
+REAL_MMIO_SLOTS = {
+    17: (0x2300000000, 0x21500, "sgx_main"),
+    31: (0x2300D04000, 0x8000, "sgx_id_uat"),
+    33: (0x2300D50000, 0x10000, "sgx_d5"),
+    34: (0x2300D10000, 0x4000, "sgx_d1"),
+    36: (0x2300D40000, 0x4000, "sgx_d4"),
+    37: (0x2300D60000, 0x20000, "sgx_d6"),
+    38: (0x2300D44000, 0x4000, "sgx_d44"),
+    39: (0x2300D4C000, 0x200, "sgx_d4c"),
+    40: (0x2300E00000, 0x4000, "sgx_coremask"),
+    42: (0x2300E40000, 0x4000, "sgx_e4"),
+    48: (0x2300E60000, 0x58, "sgx_e6"),
+    50: (0x2300D24000, 0x100, "sgx_sapt"),
+    53: (0x2300023D00, 0x200, "sgx_main_hi"),
+}
+DEFAULT_REAL_MMIO_SLOTS = (17, 31, 33, 34, 36, 37, 38, 39, 40, 42, 48, 50, 53)
+# v44: power/DVFM slots (names and PAs from AGX·PI_300·X·A0·Accelerator(X)::configureDevice).
+# Each window maps the region contiguously from its base, so instance i of a slot is at
+# base + i * stride as in the kext (AFRRegs stride 0x200000, MGPU DVFM stride 0x10000).
+REAL_MMIO_SLOTS.update({
+    20: (0x2303000000, 0x100000, "AFRRegs x4"),  # v47: 4 instances packed, see SLOT_PIECES
+    23: (0x2300F00000, 0x10000, "AFR_DVFM"),
+    24: (0x2300EC0000, 0x40000, "MGPU_DVFM x4"),  # v47: 4 instances, size field 0x10000 (SLOT_PIECES)
+    46: (0x2300E33800, 0x49C, "ThrottleStatisticCounters"),
+})
+POWER_MMIO_SLOTS = (20, 23, 24, 46)
+# v47: slots whose window is assembled from several PA pieces: slot -> (io_mappings size field
+# = the firmware's instance stride, [(pa, size), ...] mapped back to back from window +0).
+SLOT_PIECES = {
+    20: (0x40000, [(0x2303000000 + i * 0x200000, 0x40000) for i in range(4)]),
+    24: (0x10000, [(0x2300EC0000, 0x40000)]),
+}
+# --power-peek: (PA, label) read as u32 from Linux after the run; offsets the firmware wrote in v43.
+POWER_PEEK = (
+    (0x2303000000, "AFR0+0x0"),
+    (0x2303000004, "AFR0+0x4"),
+    (0x2303000010, "AFR0+0x10"),
+    (0x2303000118, "AFR0+0x118"),
+    (0x2300F00000, "AFR_DVFM+0x0"),
+    (0x2300F04000, "AFR_DVFM+0x4000"),
+    (0x2300F08000, "AFR_DVFM+0x8000"),
+    (0x2300F0C000, "AFR_DVFM+0xc000"),
+    (0x2300EC0000, "MGPU_DVFM0+0x0"),
+    (0x2300ED0000, "MGPU_DVFM1+0x0"),
+    (0x2300EE0000, "MGPU_DVFM2+0x0"),
+    (0x2300EF0000, "MGPU_DVFM3+0x0"),
+)
+KTRACE_ENABLE_ALL = 0xFFFFFFFF
+PPL_MAGIC_G17 = 0x4B1D000000000003
+INITDATA_MAGIC = 0x0C8E4339872804C0
+INITDATA_CONST28 = 0x0000000100000000
+BARRIER_ACK_MSG0 = 0x89 << 48  # 0x0089000000000000 sent on ep 0x21 once both ASCs send ep=32 type=0x9
+DEVCTRL_DOORBELL_MSG0 = (0x84 << 48) | 0x11  # 0x0084000000000011 on ep 0x21
+KICK_FW_MSG0 = 0x86 << 48  # 0x0086000000000000 on ep 0x21
+TX_CL0_DOORBELL_MSG0 = (0x83 << 48) | 0x02  # 0x0083000000000002 (GFX Compute CL_0) on ep 0x21
+WORK_MAGIC_VAL = 0x1337C0DE
+CL_PROBE_TAGS = (15, 14)  # v41: register hardware queue slot (tag 15), then ring it (tag 14)
+# v40 event rings in HWDATA_0 (firmware 0xebcc / 0xfeec): 4 descriptors x 0x20 at +0x2740:
+# +0x00 GPU ring VA (hw base reg sgx+0x21148+8*i), +0x08 firmware ring VA, +0x10 u32 count,
+# +0x14 u32 stride, +0x18 u32 hw ring index i (write index reg sgx+0x21168+8*i), +0x1c u32 read index
+EVRING_DESC_OFF = 0x2740
+EVRING_COUNT = 4
+EVRING_ENTRIES = 64
+EVRING_STRIDE = 0x40  # 0xc22c reads entry fields up to +0x38
+# v40 tag-15 WorkCommand (0x88 B, firmware 0x126e0 case 15): register hardware queue slot
+HWQ_SLOT = 0
+HWQ_A = 0  # u32 +0x04 -> descriptor bits 48..53 (v42: 0, as the macOS driver sends it)
+HWQ_B_RAW = 1  # u32 +0x1e = queue priority 0..3 (driver: KSMKickQueue+0x1c) -> 3*(4-p)-2 in bits 54..59
+HWQ_PIPE = 2  # u32 +0x22 (< 3) -> (1+pipe) in bits 60..63; 2 = compute
+# v41 tag-14 WorkCommand (0x18 B, firmware 0x12ae8): u16 +0x04 slot -> sgx+0x103a8, u16 +0x06 n ->
+# sgx+0x21018 (and a firmware total at 0xb7c88 += n); u64 +0x09 is only used for tracing
+HWQ_KICK_N = 1  # set from --hwq-kick
+# v42 KSM kick queue entry (driver KSMKickQueue::encodeNOPKickEntry, firmware 0xbfc8 reads +0x20/+0x28):
+# stride 0x200; u64 +0x00 = type (bits 1:0, NOP = 2) | timestamp << 2 (bits 2..41; low byte = ring
+# index, bits 8.. = wrap count) | queue id << 42 (7 bits) | priority << 59; +0x10/+0x18 = 128-bit KSM
+# event flag mask; u64 +0x20 = valid-parents mask, +0x28 = 32 parent entries (ts | qid << 40);
+# +0x128..+0x147 = payload (4 x u64); +0x180 = parent dependency types (2 bits each)
+HWQ_ENTRY_STRIDE = 0x200
+HWQ_ENTRY_KIND = "nop"  # set from --hwq-entry
+HWQ_TS0 = 0  # timestamp of entry 0 (ring index 0, wrap 0)
+AGX_BASE_PA = 0x2300000000
+# AGX registers the firmware itself reads (no 0xc0f0/0xc0f8: 0xc0f8 is read-to-pop)
+AGX_PEEK_OFFS = (
+    0x21000, 0x21008, 0x21010, 0x21020, 0x21028, 0x21030, 0x21038, 0x21040, 0x21048,
+    0x21050, 0x21058, 0x21060, 0x21018, 0x211E8, 0x211F0, 0x210E8, 0x210F0, 0x210F8, 0x21100, 0x21148, 0x21150,
+    0x21158, 0x21160, 0x21168, 0x21170, 0x21178, 0x21180, 0x211B8, 0x211C0, 0x211C8,
+    0x211D0, 0x211E0, 0x21208, 0x21240, 0xC020, 0xC120, 0xC128,
+)
+# v48: Fender registers (u32, sgx-relative) from G17::AGXArmFenderChinook / AGXFenderCommon
+FENDER_GATING_OFF = 0xD06030  # bit 2 set = dynamic Fender gating disabled (driver, around KSM access)
+FENDER_PEEK32_OFFS = (FENDER_GATING_OFF, 0xE01000, 0xE01010, 0xE01014)  # +0xe01000 & 0xf = GPC perf state
+FENDER_HOLD = True
+FW_VA_BASE = 0xFFFFFC0000000000  # ASC firmware image base (private TTBR1)
+FW_DUMP_MAX_PAGES = 128  # 2 MiB, the window walk_asc_ttbr1() accepts
+FW_DUMP_DEFAULT = "/root/gfx-fw.bin"
+FW_DUMP_POST_DEFAULT = "/root/gfx-fw-post.bin"
+# Firmware globals (VA offsets from FW_VA_BASE) read by the command execution path (0xebcc/0xc22c/0x126e0)
+FW_GLOBALS = (
+    (0x1096C8, "base of +0x21168 ring counters (0xefb8)"),
+    (0x108888, "pipe/state struct (+0x1a0, +0x1b8, +0x254, +0x26c)"),
+    (0x108D10, "per-slot table (0xc2dc)"),
+    (0x109410, "0xebcc early-exit flag (u32)"),
+    (0x1092A4, "trace flags (u8)"),
+    (0x109E1C, "notifier-insert enable in 0xc9f0 (u32)"),
+    (0x109D88, "0xf0f0 (u32)"),
+    (0x108A50, "0xf24c (u8)"),
+    (0x109A38, "0xf104 ptr"),
+)
+TX_RING_STRIDE = 0x18  # 24 bytes per G17 TX RunCmdQueueMsg entry (verified from x10=+0x30 at slot 2)
+DC_INIT_TYPE_GFX = 0x15
+DC_INIT_TYPE_GFX1 = 0x2A
+DC_COMPANION_TYPE_GFX = 0x3C
+CH_STATE_READ_PTR = 0x00
+CH_STATE_MID_PTR = 0x10
+CH_STATE_WRITE_PTR = 0x20
+REGC_LOG_LEVEL_OFF = 0x6A
+REGC_LOG_LEVEL_DEFAULT = 3
+FWLOG_TYPE_MASK_ALL = 0x7FF
+FWLOG_ENABLE_DEFAULT = 1
+UAT_PHYS_MASK_42 = 0x3FFFFFFC000
+
+CRASHLOG_SIZE = 0x8000
+PAGE_SIZE_16K = 0x4000
+ZERO_PAGE = b"\x00" * PAGE_SIZE_16K
+
+IOMAP_SLOT_COUNT = 60
+IOMAP_WINDOW_PAGES = 1024  # 16 MiB per io_mappings entry (0x1000000)
+IOMAP_WINDOW_SIZE = IOMAP_WINDOW_PAGES * PAGE_SIZE_16K  # 0x1000000
+IOMAP_L3_COUNT = (IOMAP_SLOT_COUNT * IOMAP_WINDOW_PAGES) // 2048  # 30 L3 tables (L2[1..30])
+SHARED_L2_ALIAS_OFFSET = 1024  # +32 GiB (bit 35) FW alias window at L2[1024..2047]
+
+# Fixed core locked RAM page indices
+IDX_TTB1_L3 = 0
+IDX_TTB0_L1 = 1
+IDX_INIT_GFX = 2
+IDX_INIT_GFX1 = 3
+L3_INIT_GFX = 0
+L3_INIT_GFX1 = 1
+
+# Region specs: (name, n_pages). Assigned automatically with >=2 guard L3 slots.
+RAM_REGION_SPEC = [
+    ("REG_A", 1),
+    ("REG_B_GFX", 8),
+    ("REG_B_GFX1", 8),
+    ("REG_C", 16),
+    ("FWSTS_GFX", 4),
+    ("FWSTS_GFX1", 4),
+    ("EXTRA_B0_GFX", 16),
+    ("EXTRA_B8_GFX1", 16),
+    ("EXTRA_C0_GFX1", 16),
+    ("HWDATA_0", 4),
+    ("HWDATA_1", 4),
+    ("HWDATA_2", 4),
+    ("HWD_FA0", 4),
+    ("HWD_FA8", 4),
+    ("HWD_FA8_80", 4),
+    ("HWD_28", 4),
+    ("HWD_GFX1_481", 12),
+    ("HWD_481_SUB", 4),
+    ("SUB200_GFX", 2),
+    ("SUB200_GFX1", 2),
+    ("SUB254", 1),
+    ("SUB25C", 1),
+    ("SUB264", 1),
+    ("SUB26C", 1),
+    ("SUB274", 1),
+    ("SUB2D0", 2),
+    ("SUB2D8", 2),
+    ("SUB2E0", 2),
+    ("SUB2E8", 2),
+    ("SUB2F0", 2),
+    ("CH_STATE_GFX", 1),
+    ("CH_RING_GFX", 48),
+    ("CH_STATE_GFX1", 1),
+    ("CH_RING_GFX1", 48),
+    ("CH1A0_STATE_GFX", 1),
+    ("CH1A0_RING_GFX", 16),
+    ("CH1B0_STATE_GFX", 1),
+    ("CH1B0_RING_GFX", 16),
+    ("CH1C0_STATE_GFX", 1),
+    ("CH1C0_RING_GFX", 16),
+    ("CH1D0_STATE_GFX", 1),
+    ("CH1D0_RING_GFX", 32),
+    ("CH1E0_STATE_GFX", 1),
+    ("CH1E0_RING_GFX", 16),
+    ("CH1F0_STATE_GFX", 1),
+    ("CH1F0_RING_GFX", 16),
+    ("CH1A0_STATE_GFX1", 1),
+    ("CH1A0_RING_GFX1", 16),
+    ("CH1B0_STATE_GFX1", 1),
+    ("CH1B0_RING_GFX1", 16),
+    ("CH1C0_STATE_GFX1", 1),
+    ("CH1C0_RING_GFX1", 16),
+    ("CH1D0_STATE_GFX1", 1),
+    ("CH1D0_RING_GFX1", 32),
+    ("CH1E0_STATE_GFX1", 1),
+    ("CH1E0_RING_GFX1", 16),
+    ("CH1F0_STATE_GFX1", 1),
+    ("CH1F0_RING_GFX1", 16),
+    ("BUF_86", 16),
+    ("CMDQ_CL", 9),
+    ("EVRING", 4),  # v40: GPU -> firmware event rings, one 16 KiB page per ring
+    ("HWQ", 8),  # v40: KSM kick queue ring of slot HWQ_SLOT (v42: 256 entries x 0x200 B)
+]
+
+
+def build_ram_regions():
+    regions = {}
+    layout = []
+    next_idx = 4
+    next_slot = 4  # leaves slots 2..3 as guard after INIT_GFX (0) and INIT_GFX1 (1)
+    used_slots = {L3_INIT_GFX, L3_INIT_GFX1}
+    for name, n_pages in RAM_REGION_SPEC:
+        l3_slot = next_slot
+        for p in range(n_pages):
+            slot = l3_slot + p
+            if slot in used_slots:
+                raise ValueError(f"overlapping L3 slot {slot} for {name}")
+            used_slots.add(slot)
+        info = (next_idx, n_pages, l3_slot)
+        regions[name] = info
+        layout.append((name, next_idx, n_pages, l3_slot))
+        next_idx += n_pages
+        next_slot += n_pages + 2
+    if next_slot > 2048:
+        raise ValueError(f"L3 slots overflow single 16K table ({next_slot} > 2048)")
+    return regions, layout, next_idx, next_slot
+
+
+RAM_REGIONS_MAP, RAM_REGION_LAYOUT, L2_0_RAM_PAGES, MAX_L3_SLOT = build_ram_regions()
+IDX_IOMAP_L3 = L2_0_RAM_PAGES
+IDX_IOMAP_P0 = IDX_IOMAP_L3 + IOMAP_L3_COUNT
+IDX_IOMAP_SINK = IDX_IOMAP_P0 + IOMAP_SLOT_COUNT
+# v45: per-page RAM behind window pages HI_FIRST..HI_FIRST+HI_PAGES-1 of HI_SLOTS (distinct offsets in the log).
+HI_SLOTS = (20, 24)
+HI_FIRST = {20: 64, 24: 16}  # v47: first window page after each slot's real part (v46: 16, 4)
+HI_PAGES = 64  # v47: 1 MiB of window per slot (v46: 256)
+IDX_IOMAP_HI = IDX_IOMAP_SINK + IOMAP_SLOT_COUNT
+TOTAL_RAM_PAGES = IDX_IOMAP_HI + len(HI_SLOTS) * HI_PAGES  # v47: 527 + 30 + 60 + 60 + 128 = 805
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True, to_console=True, to_file=True):
+        text = f"{msg}{end}"
+        if to_console:
+            sys.stdout.write(text)
+            if flush:
+                sys.stdout.flush()
+        if to_file and self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DevMemRW:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def _mmap_rw(self, addr, width, write_val=None):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + width > self.page_size:
+            raise ValueError(f"unaligned {width * 8}-bit access across page boundary: {addr:#x}")
+        prot = PROT_READ if write_val is None else (PROT_READ | PROT_WRITE)
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, prot, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            if width == 1:
+                ctype = ctypes.c_uint8
+            elif width == 4:
+                ctype = ctypes.c_uint32
+            else:
+                ctype = ctypes.c_uint64
+            if write_val is None:
+                return ctype.from_address(ptr + page_off).value
+            ctype.from_address(ptr + page_off).value = write_val
+            return None
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+    def read8(self, addr):
+        return self._mmap_rw(addr, 1)
+
+    def write8(self, addr, val):
+        self._mmap_rw(addr, 1, val & 0xFF)
+
+    def read32(self, addr):
+        return self._mmap_rw(addr, 4)
+
+    def write32(self, addr, val):
+        self._mmap_rw(addr, 4, val & 0xFFFFFFFF)
+
+    def read64(self, addr):
+        return self._mmap_rw(addr, 8)
+
+    def write64(self, addr, val):
+        self._mmap_rw(addr, 8, val & 0xFFFFFFFFFFFFFFFF)
+
+    def read_page_bytes(self, page_addr):
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ, MAP_SHARED, self.fd, page_addr)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            n = self.page_size // 8
+            src = (ctypes.c_uint64 * n).from_address(ptr)
+            buf = (ctypes.c_uint64 * n)()
+            for i in range(n):
+                buf[i] = src[i]
+            return bytes(buf)
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+    def zero_page(self, page_addr):
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, page_addr)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            n = self.page_size // 8
+            dst = (ctypes.c_uint64 * n).from_address(ptr)
+            for i in range(n):
+                dst[i] = 0
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+
+class LockedRamPages:
+    """Allocate zeroed, mlock-pinned 16 KiB RAM pages and resolve PAs via pagemap."""
+
+    def __init__(self, n_pages, page_size=PAGE_SIZE_16K):
+        self.n_pages = n_pages
+        self.page_size = page_size
+        self.size = n_pages * page_size
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.mlock.restype = ctypes.c_int
+        self.libc.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munlock.restype = ctypes.c_int
+
+        self.mm = mmap.mmap(-1, self.size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        self.base_va = 0
+        self.locked = False
+        self.pas = []
+
+        try:
+            for i in range(n_pages):
+                self.mm[i * page_size] = 0
+            tmp = ctypes.c_char.from_buffer(self.mm)
+            self.base_va = ctypes.addressof(tmp)
+            del tmp
+
+            ctypes.set_errno(0)
+            if self.libc.mlock(self.base_va, self.size) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+            self.locked = True
+
+            self.mm[: self.size] = b"\x00" * self.size
+
+            with open("/proc/self/pagemap", "rb") as pm:
+                for i in range(n_pages):
+                    page_va = self.base_va + i * page_size
+                    pm.seek((page_va // page_size) * 8)
+                    entry = struct.unpack("<Q", pm.read(8))[0]
+                    if not ((entry >> 63) & 1):
+                        raise RuntimeError(f"pagemap page {i} not present (entry={entry:#x})")
+                    pa = (entry & ((1 << 55) - 1)) << 14
+                    if pa == 0 or (pa & (page_size - 1)) != 0:
+                        raise RuntimeError(f"invalid pagemap PA={pa:#x} for page {i}")
+                    self.pas.append(pa)
+        except Exception:
+            self.close()
+            raise
+
+    def page_pa(self, idx):
+        return self.pas[idx]
+
+    def read32(self, idx, off):
+        return struct.unpack_from("<I", self.mm, idx * self.page_size + off)[0]
+
+    def read64(self, idx, off):
+        return struct.unpack_from("<Q", self.mm, idx * self.page_size + off)[0]
+
+    def write32(self, idx, off, val):
+        struct.pack_into("<I", self.mm, idx * self.page_size + off, val & 0xFFFFFFFF)
+
+    def write64(self, idx, off, val):
+        struct.pack_into("<Q", self.mm, idx * self.page_size + off, val & 0xFFFFFFFFFFFFFFFF)
+
+    def write_bytes(self, idx, off, data):
+        start = idx * self.page_size + off
+        self.mm[start : start + len(data)] = data
+
+    def read_page_bytes(self, idx):
+        start = idx * self.page_size
+        return bytes(self.mm[start : start + self.page_size])
+
+    def close(self):
+        if getattr(self, "mm", None) is not None:
+            if self.locked and self.base_va:
+                try:
+                    self.libc.munlock(self.base_va, self.size)
+                except Exception:
+                    pass
+                self.locked = False
+            self.mm.close()
+            self.mm = None
+
+
+def set_pmgr_state(devmem, log, name, addr, target, clear_reset=False, timeout_s=0.1):
+    log.write(f"  {name:9s} @ {addr:#012x} -> {target:#x}: ", end="", flush=True)
+    cur = devmem.read32(addr)
+    if clear_reset:
+        new_val = (cur & ~((1 << 31) | 0xF)) | (target & 0xF)
+    else:
+        new_val = (cur & ~0xF) | (target & 0xF)
+    devmem.write32(addr, new_val)
+
+    deadline = time.monotonic() + timeout_s
+    val = devmem.read32(addr)
+    while ((val >> 4) & 0xF) != (target & 0xF) and time.monotonic() < deadline:
+        time.sleep(0.001)
+        val = devmem.read32(addr)
+    ok = ((val >> 4) & 0xF) == (target & 0xF)
+    log.write(f"{val:#010x} (act={(val >> 4) & 0xf:#x} rst={(val >> 31) & 1}) -> {'OK' if ok else 'TIMEOUT'}")
+    return ok
+
+
+def halt_asc(devmem, base):
+    val = devmem.read32(base + ASC_CPU_CONTROL)
+    devmem.write32(base + ASC_CPU_CONTROL, val & ~ASC_CPU_CONTROL_START)
+    val = devmem.read32(base + ASC_CPU_CONTROL)
+    devmem.write32(base + ASC_CPU_CONTROL, val & ~0x20)
+
+
+def asc_send(devmem, base, msg0, msg1):
+    deadline = time.monotonic() + 0.1
+    while (devmem.read32(base + ASC_MBOX_A2I_CONTROL) & ASC_MBOX_CONTROL_FULL) and time.monotonic() < deadline:
+        time.sleep(0.0005)
+    devmem.write64(base + ASC_MBOX_A2I_SEND0, msg0)
+    devmem.write64(base + ASC_MBOX_A2I_SEND1, msg1)
+
+
+def log_rx(log, tag, idx, msg0, msg1, to_console=True, to_file=True):
+    ep = msg1 & 0xFF
+    if ep == 0:
+        mtype = (msg0 >> 52) & 0xFF
+        mname = MGMT_NAMES.get(mtype, f"TYPE_{mtype:#x}")
+        log.write(
+            f"  [{tag:4s} rx{idx:2d}] ep=0 ({mname}): msg0={msg0:#018x} msg1={msg1:#010x}",
+            to_console=to_console,
+            to_file=to_file,
+        )
+        return mtype
+    if ep == 1:
+        btype = (msg0 >> 52) & 0xF
+        n_4k = (msg0 >> 44) & 0xFF
+        iova = msg0 & ((1 << 42) - 1)
+        log.write(
+            f"  [{tag:4s} rx{idx:2d}] ep=1 (CRASHLOG): msg0={msg0:#018x} msg1={msg1:#010x} "
+            f"(btype={btype} p4k={n_4k} iova={iova:#x})",
+            to_console=to_console,
+            to_file=to_file,
+        )
+        return None
+    if ep == 32:
+        mtype = (msg0 >> 48) & 0x3F
+        log.write(
+            f"  [{tag:4s} rx{idx:2d}] ep=32 (type={mtype:#x}): msg0={msg0:#018x} msg1={msg1:#010x}",
+            to_console=to_console,
+            to_file=to_file,
+        )
+        return None
+    log.write(
+        f"  [{tag:4s} rx{idx:2d}] ep={ep} ({ep:#x}): msg0={msg0:#018x} msg1={msg1:#010x}",
+        to_console=to_console,
+        to_file=to_file,
+    )
+    return None
+
+
+def boot_asc_to_eps(devmem, log, tag, name, base, iorvbar_addr):
+    log.write(f"--- Boot {name} ({tag}) @ {base:#x} ---", to_console=False, to_file=True)
+    rvbar = devmem.read64(iorvbar_addr)
+    sts = devmem.read32(base + ASC_CPU_STATUS)
+    log.write(f"  IORVBAR={rvbar:#018x} init_CPU_STS={sts:#010x}", to_console=False, to_file=True)
+    devmem.write32(base + ASC_CPU_CONTROL, ASC_CPU_CONTROL_START)
+
+    start_t = time.monotonic()
+    last_t = start_t
+    epmap_done = False
+    msg_count = 0
+    endpoints = []
+
+    while msg_count < 32:
+        now = time.monotonic()
+        if (now - start_t) > 1.5:
+            break
+        if epmap_done and (now - last_t) > 0.2:
+            break
+        ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+        if ctrl & ASC_MBOX_CONTROL_EMPTY:
+            time.sleep(0.001)
+            continue
+        msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+        msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+        last_t = time.monotonic()
+        msg_count += 1
+        mtype = log_rx(log, tag, msg_count, msg0, msg1, to_console=False, to_file=True)
+        if (msg1 & 0xFF) == 0:
+            if mtype == RTKIT_MGMT_HELLO:
+                min_ver = msg0 & 0xFFFF
+                max_ver = (msg0 >> 16) & 0xFFFF
+                ver = min(12, max_ver) if max_ver >= min_ver else min_ver
+                ver = max(ver, min_ver)
+                ack0 = (RTKIT_MGMT_HELLO_ACK << 52) | (ver << 16) | ver
+                asc_send(devmem, base, ack0, 0)
+            elif mtype == RTKIT_MGMT_EPMAP:
+                done = (msg0 >> 51) & 1
+                ebase = (msg0 >> 32) & 0x7
+                bitmap = msg0 & 0xFFFFFFFF
+                endpoints.extend([ebase * 32 + b for b in range(32) if (bitmap >> b) & 1])
+                reply0 = (RTKIT_MGMT_EPMAP_REPLY << 52) | (ebase << 32) | ((1 << 51) if done else 1)
+                asc_send(devmem, base, reply0, 0)
+                if done:
+                    epmap_done = True
+
+    if not epmap_done:
+        log.write(f"  {tag:4s}: EPMAP failed/timeout (IORVBAR={rvbar:#x}, init_STS={sts:#x}, msgs={msg_count})")
+        return msg_count, False
+
+    asc_send(devmem, base, (RTKIT_MGMT_START_EP << 52) | (1 << 32) | (1 << 1), 0)
+    iop_ack = False
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and not iop_ack:
+        ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+        if ctrl & ASC_MBOX_CONTROL_EMPTY:
+            time.sleep(0.001)
+            continue
+        msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+        msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+        msg_count += 1
+        mtype = log_rx(log, tag, msg_count, msg0, msg1, to_console=False, to_file=True)
+        ep = msg1 & 0xFF
+        if ep == 1 and ((msg0 >> 52) & 0xF) == 1 and (msg0 & ((1 << 42) - 1)) != 0:
+            asc_send(devmem, base, msg0, 1)
+        elif ep == 0 and mtype == RTKIT_MGMT_IOP_PWR_STATE_ACK:
+            iop_ack = True
+
+    if not iop_ack:
+        asc_send(devmem, base, (RTKIT_MGMT_IOP_PWR_STATE << 52) | RTKIT_PWR_ON, 0)
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and not iop_ack:
+            ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+            if ctrl & ASC_MBOX_CONTROL_EMPTY:
+                time.sleep(0.001)
+                continue
+            msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+            msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+            msg_count += 1
+            mtype = log_rx(log, tag, msg_count, msg0, msg1, to_console=False, to_file=True)
+            if (msg1 & 0xFF) == 0 and mtype == RTKIT_MGMT_IOP_PWR_STATE_ACK:
+                iop_ack = True
+
+    asc_send(devmem, base, (RTKIT_MGMT_AP_PWR_STATE << 52) | RTKIT_PWR_ON, 0)
+    for ep in (32, 33):
+        if ep in endpoints:
+            asc_send(devmem, base, (RTKIT_MGMT_START_EP << 52) | (ep << 32) | (1 << 1), 0)
+
+    ap_ack = False
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+        if ctrl & ASC_MBOX_CONTROL_EMPTY:
+            if ap_ack:
+                break
+            time.sleep(0.001)
+            continue
+        msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+        msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+        msg_count += 1
+        mtype = log_rx(log, tag, msg_count, msg0, msg1, to_console=False, to_file=True)
+        if (msg1 & 0xFF) == 0 and mtype == RTKIT_MGMT_AP_PWR_STATE:
+            ap_ack = True
+
+    eps = sorted(set(endpoints))
+    log.write(f"  {tag:4s}: IORVBAR={rvbar:#018x} ready (ap_ack={ap_ack}, eps={eps}, msgs={msg_count})")
+    return msg_count, True
+
+
+def read_nonzero_qwords(devmem, page_addr):
+    raw = devmem.read_page_bytes(page_addr)
+    words = struct.unpack("<" + "Q" * (len(raw) // 8), raw)
+    return [(i * 8, v) for i, v in enumerate(words) if v != 0]
+
+
+def inspect_post_boot_mem(devmem, log):
+    log.write("=== 3. Post-boot FW Memory Inspection ===")
+    for label, pa in (("HANDOFF", HANDOFF_PA), ("SHARED_L2", SHARED_L2_PA)):
+        nz = read_nonzero_qwords(devmem, pa)
+        sample = ", ".join(f"+{o:#x}={v:#x}" for o, v in nz[:4])
+        log.write(
+            f"  {label:9s} @ {pa:#x}: nz={len(nz)}" + (f" | {sample}" if sample else ""),
+            to_console=True,
+            to_file=False,
+        )
+        log.write(f"  {label:9s} @ {pa:#x}: nz={len(nz)}", to_console=False, to_file=True)
+        for o, v in nz[:32]:
+            log.write(f"    +{o:#06x}: {v:#018x}", to_console=False, to_file=True)
+
+    ttbat_nz = []
+    for slot in range(4):
+        t0 = devmem.read64(TTBAT_PA + slot * 16 + 0x00)
+        t1 = devmem.read64(TTBAT_PA + slot * 16 + 0x08)
+        if t0 or t1:
+            ttbat_nz.append((slot, t0, t1))
+    if ttbat_nz:
+        for slot, t0, t1 in ttbat_nz:
+            log.write(f"  TTBAT[{slot}]: ttb0={t0:#018x} ttb1={t1:#018x}")
+    else:
+        log.write(f"  TTBAT[0..3] @ {TTBAT_PA:#x}: all zero")
+
+    nz_pg00 = []
+    nz_pg16 = []
+    nz_pages = []
+    for pg in range(SHARED_REGION_PAGES):
+        pa = SHARED_REGION_PA + pg * PAGE_SIZE_16K
+        nz = read_nonzero_qwords(devmem, pa)
+        if nz:
+            nz_pages.append((pg, pa, nz))
+        if pg == 0:
+            nz_pg00 = nz
+        elif pg == 16:
+            nz_pg16 = nz
+
+    log.write(f"  gfx-shared-region: {len(nz_pages)}/{SHARED_REGION_PAGES} non-zero pages (pg00..pg15 GFX, pg16..pg31 GFX1)")
+    for pg, pa, nz in nz_pages:
+        log.write(f"    pg{pg:02d} @ {pa:#x}: nz={len(nz)}", to_console=False, to_file=True)
+        for o, v in nz[:16]:
+            log.write(f"      +{o:#06x}: {v:#018x}", to_console=False, to_file=True)
+
+    for label, pa, nz in (
+        ("pg00 (GFX L1)", SHARED_REGION_PA, nz_pg00),
+        ("pg16 (GFX1 L1)", SHARED_REGION_PA + 16 * PAGE_SIZE_16K, nz_pg16),
+    ):
+        summary = ", ".join(f"[{o // 8}]={v:#x}" for o, v in nz)
+        log.write(f"  {label:14s}: nz={len(nz)} | {summary}", to_console=True, to_file=False)
+        log.write(f"  {label} @ {pa:#x}: nz={len(nz)}", to_console=False, to_file=True)
+        for o, v in nz:
+            log.write(f"    L1[{o // 8}] (+{o:#x}) = {v:#018x}", to_console=False, to_file=True)
+
+    pa_mask = 0xFFFFFFFFC000
+    l2_pg00 = [o // 8 for o, v in nz_pg00 if (v & 1) and (v & pa_mask) == SHARED_L2_PA]
+    l2_pg16 = [o // 8 for o, v in nz_pg16 if (v & 1) and (v & pa_mask) == SHARED_L2_PA]
+    common_l2 = [idx for idx in l2_pg00 if idx in l2_pg16]
+    if common_l2:
+        l1_idx = common_l2[0]
+        linked_already = True
+    elif l2_pg00:
+        l1_idx = l2_pg00[0]
+        linked_already = False
+    elif l2_pg16:
+        l1_idx = l2_pg16[0]
+        linked_already = False
+    else:
+        l1_idx = 2
+        linked_already = False
+
+    log.write(f"  SHARED_L2 link: l1_idx={l1_idx} linked_already={linked_already} (pg00={l2_pg00} pg16={l2_pg16})")
+    return l1_idx, linked_already
+
+
+def build_uat_geometry_block():
+    """Return 104-byte (0x68) G17 42-bit UAT geometry block for InitData +0x30..+0x97."""
+    hdr = struct.pack("<HBBI", 0x4000, 14, 3, 0)
+    lvl0 = struct.pack("<BBBBHHQQQ", 8, 14, 14, 36, 64, 0x4000, 1, UAT_PHYS_MASK_42, 63 << 36)
+    lvl1 = struct.pack("<BBBBHHQQQ", 8, 14, 14, 25, 2048, 0x4000, 1, UAT_PHYS_MASK_42, 2047 << 25)
+    lvl2 = struct.pack("<BBBBHHQQQ", 8, 14, 14, 14, 2048, 0x4000, 1, UAT_PHYS_MASK_42, 2047 << 14)
+    return hdr + lvl0 + lvl1 + lvl2
+
+
+def populate_reg_b_ptrs(ram, start_idx, va, suffix):
+    """Populate regionB sub-struct FWVAs and ChannelInfo tables at +0x020..+0x1ff."""
+    sub_ptrs = (
+        (0x000, va["HWDATA_0"]),
+        (0x008, va["HWDATA_1"]),
+        (0x010, va["HWDATA_2"]),
+        (0x200, va[f"SUB200_{suffix}"]),
+        (0x254, va["SUB254"]),
+        (0x25C, va["SUB25C"]),
+        (0x264, va["SUB264"]),
+        (0x26C, va["SUB26C"]),
+        (0x274, va["SUB274"]),
+        (0x2D0, va["SUB2D0"]),
+        (0x2D8, va["SUB2D8"]),
+        (0x2E0, va["SUB2E0"]),
+        (0x2E8, va["SUB2E8"]),
+        (0x2F0, va["SUB2F0"]),
+    )
+    for off, val in sub_ptrs:
+        ram.write64(start_idx, off, val)
+
+    st_base = va[f"CH_STATE_{suffix}"]
+    rb_base = va[f"CH_RING_{suffix}"]
+    for slot in range(12):
+        off = 0x20 + slot * 32
+        st = st_base + slot * 0x200
+        ram.write64(start_idx, off + 0x00, st + CH_STATE_READ_PTR)
+        ram.write64(start_idx, off + 0x08, st + CH_STATE_MID_PTR)
+        ram.write64(start_idx, off + 0x10, st + CH_STATE_WRITE_PTR)
+        ram.write64(start_idx, off + 0x18, rb_base + slot * 0x10000)
+
+    # G17 DevCtrl is a 32-byte (4-pointer) descriptor at REG_B + 0x1a0..+0x1bf
+    dc_st = va[f"CH1A0_STATE_{suffix}"]
+    dc_rb = va[f"CH1A0_RING_{suffix}"]
+    ram.write64(start_idx, 0x1A0, dc_st + CH_STATE_READ_PTR)
+    ram.write64(start_idx, 0x1A8, dc_st + CH_STATE_MID_PTR)
+    ram.write64(start_idx, 0x1B0, dc_st + CH_STATE_WRITE_PTR)
+    ram.write64(start_idx, 0x1B8, dc_rb)
+
+    # 4 GPU->CPU RX channels remain 16-byte (state, ring) pairs at REG_B + 0x1c0..+0x1ff
+    for ch_off, ch_tag in (
+        (0x1C0, "CH1C0"),
+        (0x1D0, "CH1D0"),
+        (0x1E0, "CH1E0"),
+        (0x1F0, "CH1F0"),
+    ):
+        ram.write64(start_idx, ch_off, va[f"{ch_tag}_STATE_{suffix}"])
+        ram.write64(start_idx, ch_off + 8, va[f"{ch_tag}_RING_{suffix}"])
+
+    if suffix == "GFX1":
+        ram.write64(start_idx, 0x481, va["HWD_GFX1_481"])
+
+    return ram.read_page_bytes(start_idx)
+
+
+def parse_mmio_slots(spec):
+    """Parse a comma-separated --mmio-slots spec into a sorted tuple of validated slot indices."""
+    if spec is None:
+        return None
+    text = spec.strip().lower()
+    if text in ("", "none"):
+        return ()
+    slots = []
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            s = int(item, 0)
+        except ValueError as e:
+            raise ValueError(f"invalid mmio slot {item!r}") from e
+        if s not in REAL_MMIO_SLOTS:
+            known = ",".join(str(k) for k in sorted(REAL_MMIO_SLOTS))
+            raise ValueError(f"unknown mmio slot {s} (supported: {known})")
+        pa, size, _ = REAL_MMIO_SLOTS[s]
+        pa_off = pa & (PAGE_SIZE_16K - 1)
+        if pa_off + size > IOMAP_WINDOW_SIZE:
+            raise ValueError(
+                f"mmio slot {s} PA {pa:#x} size {size:#x} exceeds {IOMAP_WINDOW_SIZE:#x} window"
+            )
+        slots.append(s)
+    return tuple(sorted(set(slots)))
+
+
+def setup_handoff_uat_and_initdata(
+    devmem, ram, log, l1_idx, linked_already, ktrace=True, fwlog=True, real_mmio_slots=()
+):
+    if real_mmio_slots == DEFAULT_REAL_MMIO_SLOTS:
+        mmio_tag = f"REAL({len(real_mmio_slots)} sgx)"
+    elif real_mmio_slots:
+        mmio_tag = f"REAL({','.join(str(s) for s in real_mmio_slots)})"
+    else:
+        mmio_tag = "shadow(31,40)"
+    log.write(
+        f"=== 4. Setup {TOTAL_RAM_PAGES} RAM Pages (InitData v48, mmio={mmio_tag}) + HANDOFF v3 + TTBAT[0] ==="
+    )
+    ttb1_l3_pa = ram.page_pa(IDX_TTB1_L3)
+    ttb0_l1_pa = ram.page_pa(IDX_TTB0_L1)
+    init_gfx_pa = ram.page_pa(IDX_INIT_GFX)
+    init_gfx1_pa = ram.page_pa(IDX_INIT_GFX1)
+
+    ram.write64(IDX_TTB1_L3, L3_INIT_GFX * 8, init_gfx_pa | PTE_FW_RW)
+    ram.write64(IDX_TTB1_L3, L3_INIT_GFX1 * 8, init_gfx1_pa | PTE_FW_RW)
+
+    va_base = 0xFFFFFC0000000000 + (l1_idx << 36)
+    va = {
+        "INIT_GFX": va_base + L3_INIT_GFX * PAGE_SIZE_16K,
+        "INIT_GFX1": va_base + L3_INIT_GFX1 * PAGE_SIZE_16K,
+    }
+    for name, start_idx, n_pages, l3_slot in RAM_REGION_LAYOUT:
+        va[name] = va_base + l3_slot * PAGE_SIZE_16K
+        for p in range(n_pages):
+            ram.write64(IDX_TTB1_L3, (l3_slot + p) * 8, ram.page_pa(start_idx + p) | PTE_FW_RW)
+
+    uat_geom = build_uat_geometry_block()
+
+    # Populate INIT_GFX
+    ram.write64(IDX_INIT_GFX, 0x00, INITDATA_MAGIC)
+    ram.write64(IDX_INIT_GFX, 0x08, va["REG_A"])
+    ram.write64(IDX_INIT_GFX, 0x18, va["REG_B_GFX"])
+    ram.write64(IDX_INIT_GFX, 0x20, va["REG_C"])
+    ram.write64(IDX_INIT_GFX, 0x28, INITDATA_CONST28)
+    ram.write_bytes(IDX_INIT_GFX, 0x30, uat_geom)
+    ram.write64(IDX_INIT_GFX, 0xA8, va["FWSTS_GFX"])
+    ram.write64(IDX_INIT_GFX, 0xB0, va["EXTRA_B0_GFX"])
+
+    # Populate INIT_GFX1
+    ram.write64(IDX_INIT_GFX1, 0x00, INITDATA_MAGIC)
+    ram.write64(IDX_INIT_GFX1, 0x08, va["REG_A"])
+    ram.write64(IDX_INIT_GFX1, 0x18, va["REG_B_GFX1"])
+    ram.write64(IDX_INIT_GFX1, 0x20, va["REG_C"])
+    ram.write64(IDX_INIT_GFX1, 0x28, INITDATA_CONST28)
+    ram.write_bytes(IDX_INIT_GFX1, 0x30, uat_geom)
+    ram.write64(IDX_INIT_GFX1, 0xA8, va["FWSTS_GFX1"])
+    ram.write64(IDX_INIT_GFX1, 0xB8, va["EXTRA_B8_GFX1"])
+    ram.write64(IDX_INIT_GFX1, 0xC0, va["EXTRA_C0_GFX1"])
+
+    # Populate HWDATA_0 +0x28/+0x30, io_mappings[0..59] (+0x640..+0xf9f, stride 0x28), +0xfa0/+0xfa8,
+    # HWD_FA8 (+0x80), and inter-ASC sync cross-pointers in EXTRA_B0_GFX / EXTRA_B8_GFX1.
+    # Each io_mappings[i] receives its own isolated 16 MiB virtual window via L2[1..30].
+    hwd0_idx = RAM_REGIONS_MAP["HWDATA_0"][0]
+    hwd28_idx = RAM_REGIONS_MAP["HWD_28"][0]
+    ram.write64(hwd0_idx, 0x28, va["HWD_28"])
+    ram.write64(hwd0_idx, 0x30, ram.page_pa(hwd28_idx))
+    if "EVRING" in va:
+        for e in range(EVRING_COUNT):
+            ring_va = va["EVRING"] + e * PAGE_SIZE_16K
+            d = EVRING_DESC_OFF + e * 0x20
+            ram.write64(hwd0_idx, d + 0x00, ring_va)
+            ram.write64(hwd0_idx, d + 0x08, ring_va)
+            ram.write32(hwd0_idx, d + 0x10, EVRING_ENTRIES)
+            ram.write32(hwd0_idx, d + 0x14, EVRING_STRIDE)
+            ram.write32(hwd0_idx, d + 0x18, e)
+            ram.write32(hwd0_idx, d + 0x1C, 0)
+
+    for t in range(IOMAP_L3_COUNT):
+        s0 = 2 * t
+        s1 = 2 * t + 1
+        entries = (
+            [ram.page_pa(IDX_IOMAP_P0 + s0) | PTE_FW_RW]
+            + [ram.page_pa(IDX_IOMAP_SINK + s0) | PTE_FW_RW] * (IOMAP_WINDOW_PAGES - 1)
+            + [ram.page_pa(IDX_IOMAP_P0 + s1) | PTE_FW_RW]
+            + [ram.page_pa(IDX_IOMAP_SINK + s1) | PTE_FW_RW] * (IOMAP_WINDOW_PAGES - 1)
+        )
+        ram.write_bytes(IDX_IOMAP_L3 + t, 0, struct.pack("<2048Q", *entries))
+
+    iomap_va_base = va_base + (1 << 25)
+    for i in range(IOMAP_SLOT_COUNT):
+        off = 0x640 + i * 0x28
+        ram.write64(hwd0_idx, off + 0x00, ram.page_pa(IDX_IOMAP_P0 + i))
+        ram.write64(hwd0_idx, off + 0x08, iomap_va_base + i * IOMAP_WINDOW_SIZE)
+        ram.write64(hwd0_idx, off + 0x10, (PAGE_SIZE_16K << 32) | IOMAP_WINDOW_SIZE)
+        ram.write64(hwd0_idx, off + 0x18, 1)
+        ram.write64(hwd0_idx, off + 0x20, 0)
+    for s in real_mmio_slots:
+        pa, size, label = REAL_MMIO_SLOTS[s]
+        field, pieces = SLOT_PIECES.get(s, (size, [(pa, size)]))
+        pa_off = pa & (PAGE_SIZE_16K - 1)
+        l3_t = s // 2
+        base_e = (s % 2) * 1024
+        n_pages = 0
+        for ppa, psize in pieces:
+            ppage = ppa & ~(PAGE_SIZE_16K - 1)
+            pn = ((ppa & (PAGE_SIZE_16K - 1)) + psize + PAGE_SIZE_16K - 1) // PAGE_SIZE_16K
+            for p in range(pn):
+                ram.write64(
+                    IDX_IOMAP_L3 + l3_t, (base_e + n_pages + p) * 8, (ppage + p * PAGE_SIZE_16K) | PTE_FW_MMIO
+                )
+            n_pages += pn
+        off = 0x640 + s * 0x28
+        slot_va = iomap_va_base + s * IOMAP_WINDOW_SIZE + pa_off
+        ram.write64(hwd0_idx, off + 0x00, pa)
+        ram.write64(hwd0_idx, off + 0x08, slot_va)
+        ram.write64(hwd0_idx, off + 0x10, (field << 32) | field)
+        if len(pieces) > 1 or field != size:
+            log.write(
+                f"  REAL MMIO slot {s:2d} pieces: field={field:#x} "
+                + ", ".join(f"{ppa:#x}+{psize:#x}" for ppa, psize in pieces),
+                to_console=False,
+                to_file=True,
+            )
+        log.write(
+            f"  REAL MMIO slot {s:2d} ({label}): PA={pa:#x} size={size:#x} ({n_pages}p) VA={slot_va:#x}",
+            to_console=False,
+            to_file=True,
+        )
+    for k, s in enumerate(HI_SLOTS):
+        l3_t = s // 2
+        base_e = (s % 2) * 1024
+        for j in range(HI_PAGES):
+            ram.write64(
+                IDX_IOMAP_L3 + l3_t,
+                (base_e + HI_FIRST[s] + j) * 8,
+                ram.page_pa(IDX_IOMAP_HI + k * HI_PAGES + j) | PTE_FW_RW,
+            )
+    log.write(
+        "  IOMAP_HI: "
+        + ", ".join(
+            f"slot {s} +{HI_FIRST[s] * PAGE_SIZE_16K:#x}..+{(HI_FIRST[s] + HI_PAGES) * PAGE_SIZE_16K - 1:#x}"
+            for s in HI_SLOTS
+        )
+        + " on own RAM pages",
+        to_console=False,
+        to_file=True,
+    )
+    iomap_exp = {}
+    if 31 not in real_mmio_slots:
+        for off in (0x00, 0x08, 0x10, 0x14, 0x18, 0x1C):
+            ram.write32(IDX_IOMAP_P0 + 31, off, devmem.read32(SGX_ID_PA + off))
+        iomap_exp[31] = ram.read_page_bytes(IDX_IOMAP_P0 + 31)
+    if 40 not in real_mmio_slots:
+        for off in (0x1500, 0x1504, 0x1508):
+            ram.write32(IDX_IOMAP_P0 + 40, off, devmem.read32(SGX_COREMASK_PA + off))
+        iomap_exp[40] = ram.read_page_bytes(IDX_IOMAP_P0 + 40)
+    ram.write64(hwd0_idx, 0xFA0, va["HWD_FA0"])
+    ram.write64(hwd0_idx, 0xFA8, va["HWD_FA8"])
+    hwdfa8_idx = RAM_REGIONS_MAP["HWD_FA8"][0]
+    ram.write64(hwdfa8_idx, 0x80, va["HWD_FA8_80"])
+
+    b0_idx = RAM_REGIONS_MAP["EXTRA_B0_GFX"][0]
+    b0_sync_pg = 0xE71C // PAGE_SIZE_16K
+    b0_sync_idx = b0_idx + b0_sync_pg
+    ram.write32(b0_sync_idx, 0xE71C % PAGE_SIZE_16K, 0)
+    ram.write64(b0_sync_idx, 0xE720 % PAGE_SIZE_16K, va["EXTRA_B8_GFX1"] + 0x784)
+
+    b8_idx = RAM_REGIONS_MAP["EXTRA_B8_GFX1"][0]
+    ram.write32(b8_idx, 0x784, 1)
+    ram.write64(b8_idx, 0x788, va["EXTRA_B0_GFX"] + 0xE71C)
+
+    h481_idx = RAM_REGIONS_MAP["HWD_GFX1_481"][0]
+    h481_sub_pg = 0x8284 // PAGE_SIZE_16K
+    h481_sub_idx = h481_idx + h481_sub_pg
+    ram.write64(h481_sub_idx, 0x8284 % PAGE_SIZE_16K, va["HWD_481_SUB"])
+
+    regc_idx = RAM_REGIONS_MAP["REG_C"][0]
+    ram.write_bytes(regc_idx, REGC_LOG_LEVEL_OFF, struct.pack("<I", REGC_LOG_LEVEL_DEFAULT))
+    if ktrace:
+        ram.write32(regc_idx, 0x00, KTRACE_ENABLE_ALL)
+
+    sub200_gfx_idx = RAM_REGIONS_MAP["SUB200_GFX"][0]
+    sub200_gfx1_idx = RAM_REGIONS_MAP["SUB200_GFX1"][0]
+    if fwlog:
+        for s_idx in (sub200_gfx_idx, sub200_gfx1_idx):
+            ram.write32(s_idx, 0x00, FWLOG_TYPE_MASK_ALL)
+            ram.write32(s_idx, 0x04, FWLOG_ENABLE_DEFAULT)
+
+    exp_pages = {
+        "HWDATA_0": {0: ram.read_page_bytes(hwd0_idx)},
+        "HWD_FA8": {0: ram.read_page_bytes(hwdfa8_idx)},
+        "REG_B_GFX": {0: populate_reg_b_ptrs(ram, RAM_REGIONS_MAP["REG_B_GFX"][0], va, "GFX")},
+        "REG_B_GFX1": {0: populate_reg_b_ptrs(ram, RAM_REGIONS_MAP["REG_B_GFX1"][0], va, "GFX1")},
+        "REG_C": {0: ram.read_page_bytes(regc_idx)},
+        "SUB200_GFX": {0: ram.read_page_bytes(sub200_gfx_idx)},
+        "SUB200_GFX1": {0: ram.read_page_bytes(sub200_gfx1_idx)},
+        "EXTRA_B0_GFX": {b0_sync_pg: ram.read_page_bytes(b0_sync_idx)},
+        "EXTRA_B8_GFX1": {0: ram.read_page_bytes(b8_idx)},
+        "HWD_GFX1_481": {h481_sub_pg: ram.read_page_bytes(h481_sub_idx)},
+    }
+    if iomap_exp:
+        exp_pages["IOMAP_DUMMY"] = iomap_exp
+
+    devmem.write64(SHARED_L2_PA + 0x00, ttb1_l3_pa | 0x3)
+    devmem.write64(SHARED_L2_PA + SHARED_L2_ALIAS_OFFSET * 8, ttb1_l3_pa | 0x3)
+    for t in range(IOMAP_L3_COUNT):
+        entry = ram.page_pa(IDX_IOMAP_L3 + t) | 0x3
+        devmem.write64(SHARED_L2_PA + (1 + t) * 8, entry)
+        devmem.write64(SHARED_L2_PA + (SHARED_L2_ALIAS_OFFSET + 1 + t) * 8, entry)
+
+    pg00_l1_addr = SHARED_REGION_PA + l1_idx * 8
+    pg16_l1_addr = (SHARED_REGION_PA + 16 * PAGE_SIZE_16K) + l1_idx * 8
+    wrote_l1_links = False
+    if not linked_already:
+        cur0 = devmem.read64(pg00_l1_addr)
+        cur16 = devmem.read64(pg16_l1_addr)
+        if cur0 != 0 or cur16 != 0:
+            raise RuntimeError(
+                f"refusing to overwrite L1[{l1_idx}] (pg00={cur0:#x}, pg16={cur16:#x})"
+            )
+        devmem.write64(pg00_l1_addr, SHARED_L2_PA | 0x3)
+        devmem.write64(pg16_l1_addr, SHARED_L2_PA | 0x3)
+        wrote_l1_links = True
+
+    magic_fw = devmem.read64(HANDOFF_PA + 0x08)
+    magic = magic_fw if magic_fw else PPL_MAGIC_G17
+    devmem.write64(HANDOFF_PA + 0x00, magic)
+    devmem.write8(HANDOFF_PA + 0x638, 0)
+    devmem.write64(HANDOFF_PA + 0x640, 0)
+
+    lock_ok = True
+    devmem.write8(HANDOFF_PA + 0x10, 1)
+    deadline = time.monotonic() + 0.2
+    while devmem.read8(HANDOFF_PA + 0x11) != 0:
+        if time.monotonic() >= deadline:
+            lock_ok = False
+            break
+        if devmem.read32(HANDOFF_PA + 0x14) != 0:
+            devmem.write8(HANDOFF_PA + 0x10, 0)
+            while devmem.read32(HANDOFF_PA + 0x14) != 0 and time.monotonic() < deadline:
+                time.sleep(0.0001)
+            devmem.write8(HANDOFF_PA + 0x10, 1)
+
+    try:
+        devmem.write64(TTBAT_PA + 0x00, ttb0_l1_pa | 0x1)
+        devmem.write64(TTBAT_PA + 0x08, SHARED_REGION_PA | 0x1)
+    finally:
+        devmem.write32(HANDOFF_PA + 0x14, 1)
+        devmem.write8(HANDOFF_PA + 0x10, 0)
+
+    devmem.write32(UAT_TLB_INV, 0)
+    ttb0_chk = devmem.read64(TTBAT_PA + 0x00)
+    ttb1_chk = devmem.read64(TTBAT_PA + 0x08)
+    log.write(
+        f"  L3={ttb1_l3_pa:#x} TTBAT[0]=({ttb0_chk:#x}, {ttb1_chk:#x}) lock={lock_ok} MAGIC={magic:#x}"
+    )
+    log.write(
+        f"  VAs: GFX={va['INIT_GFX']:#x} B0={va['EXTRA_B0_GFX']:#x} SUB200={va['SUB200_GFX']:#x} "
+        f"CHRING={va['CH_RING_GFX']:#x} BUF_86={va['BUF_86']:#x} CMDQ_CL={va['CMDQ_CL']:#x}",
+        to_console=False,
+        to_file=True,
+    )
+    return va, exp_pages, wrote_l1_links
+
+
+def cleanup_uat(devmem, log, l1_idx, wrote_l1_links):
+    log.write("=== 9. Cleanup UAT slot 0, SHARED_L2 & HANDOFF AP fields ===")
+    devmem.write64(TTBAT_PA + 0x00, 0)
+    devmem.write64(TTBAT_PA + 0x08, 0)
+    for l2i in range(1 + IOMAP_L3_COUNT):
+        devmem.write64(SHARED_L2_PA + l2i * 8, 0)
+        devmem.write64(SHARED_L2_PA + (SHARED_L2_ALIAS_OFFSET + l2i) * 8, 0)
+    if wrote_l1_links:
+        devmem.write64(SHARED_REGION_PA + l1_idx * 8, 0)
+        devmem.write64((SHARED_REGION_PA + 16 * PAGE_SIZE_16K) + l1_idx * 8, 0)
+    devmem.write64(HANDOFF_PA + 0x00, 0)
+    devmem.write8(HANDOFF_PA + 0x10, 0)
+    devmem.write32(HANDOFF_PA + 0x14, 0)
+
+
+def extract_ascii(raw_bytes, min_len=5, max_chars=120):
+    runs = []
+    cur = []
+    for b in raw_bytes:
+        if 0x20 <= b <= 0x7E:
+            cur.append(chr(b))
+        else:
+            if len(cur) >= min_len:
+                runs.append("".join(cur))
+            cur = []
+    if len(cur) >= min_len:
+        runs.append("".join(cur))
+    if not runs:
+        return ""
+    joined = " | ".join(runs)
+    if len(joined) > max_chars:
+        return joined[: max_chars - 3] + "..."
+    return joined
+
+
+def walk_asc_ttbr1(devmem, l1_pa, va_addr):
+    """Translate an ASC firmware VA in 0xfffffc0000000000..+0x200000 via its private TTBR1."""
+    if devmem is None or not l1_pa:
+        return None
+    if not (0xFFFFFC0000000000 <= va_addr < 0xFFFFFC0000200000):
+        return None
+    try:
+        l1_e = devmem.read64(l1_pa + ((va_addr >> 36) & 0x3F) * 8)
+        if (l1_e & 3) != 3:
+            return None
+        l2_pa = l1_e & UAT_PHYS_MASK_42
+        if not (0x10000000000 <= l2_pa < 0x10900000000):
+            return None
+
+        l2_e = devmem.read64(l2_pa + ((va_addr >> 25) & 0x7FF) * 8)
+        if (l2_e & 3) != 3:
+            return None
+        l3_pa = l2_e & UAT_PHYS_MASK_42
+        if not (0x10000000000 <= l3_pa < 0x10900000000):
+            return None
+
+        l3_e = devmem.read64(l3_pa + ((va_addr >> 14) & 0x7FF) * 8)
+        if (l3_e & 1) != 1:
+            return None
+        pg_pa = l3_e & UAT_PHYS_MASK_42
+        if not (0x10000000000 <= pg_pa < 0x10900000000):
+            return None
+    except OSError:
+        return None
+    return pg_pa + (va_addr & 0x3FFF)
+
+
+def dump_fw_image(devmem, log, tag, l1_pa, out_path, max_pages=FW_DUMP_MAX_PAGES):
+    """Copy an ASC firmware image (VA FW_VA_BASE.., private TTBR1) to out_path; holes are zero-filled."""
+    chunks = []
+    runs = []  # (first_page, n_pages, first_pa) of physically contiguous mapped pages
+    holes = 0
+    last_mapped = -1
+    for i in range(max_pages):
+        pa = walk_asc_ttbr1(devmem, l1_pa, FW_VA_BASE + i * PAGE_SIZE_16K)
+        if pa is None:
+            chunks.append(ZERO_PAGE)
+            holes += 1
+            continue
+        try:
+            step = devmem.page_size
+            page = b"".join(devmem.read_page_bytes(pa + o) for o in range(0, PAGE_SIZE_16K, step))
+        except OSError as e:
+            log.write(f"  FW dump {tag}: read failed at VA+{i * PAGE_SIZE_16K:#x} PA {pa:#x}: {e}")
+            chunks.append(ZERO_PAGE)
+            holes += 1
+            continue
+        chunks.append(page[:PAGE_SIZE_16K])
+        last_mapped = i
+        if runs and runs[-1][0] + runs[-1][1] == i and runs[-1][2] + runs[-1][1] * PAGE_SIZE_16K == pa:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1, runs[-1][2])
+        else:
+            runs.append((i, 1, pa))
+    if last_mapped < 0:
+        log.write(f"  FW dump {tag}: VA {FW_VA_BASE:#x} not mapped, nothing written")
+        return None
+    data = b"".join(chunks[: last_mapped + 1])
+    holes -= max_pages - (last_mapped + 1)
+    with open(out_path, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    sha = hashlib.sha256(data).hexdigest()[:16]
+    log.write(
+        f"  FW dump {tag}: {last_mapped + 1} pages ({len(data):#x} B, holes={holes}) "
+        f"VA {FW_VA_BASE:#x} -> {out_path} sha256={sha}"
+    )
+    run_str = ", ".join(f"VA+{p * PAGE_SIZE_16K:#x}..+{(p + n) * PAGE_SIZE_16K:#x}=PA {a:#x}" for p, n, a in runs)
+    log.write(f"    runs: {run_str}", to_console=False, to_file=True)
+    return data
+
+
+def log_fw_globals(log, data):
+    """Print the FW_GLOBALS qwords from a firmware image dump."""
+    for off, what in FW_GLOBALS:
+        if off + 8 <= len(data):
+            v = struct.unpack_from("<Q", data, off)[0]
+            log.write(f"    G[{off:#x}] = {v:#018x}  {what}")
+
+
+def peek_fw_string(devmem, l1_pa, va_addr):
+    """Safely read an ASCII/hex string from an ASC TTBR1-mapped FWVA via aligned 64-bit reads."""
+    pa = walk_asc_ttbr1(devmem, l1_pa, va_addr)
+    if pa is None:
+        return None
+    max_end = (pa & ~(PAGE_SIZE_16K - 1)) + PAGE_SIZE_16K
+    a_pa = pa & ~7
+    shift = pa - a_pa
+    n_words = min(9, (max_end - a_pa) // 8)
+    words = []
+    for k in range(n_words):
+        try:
+            words.append(devmem.read64(a_pa + k * 8))
+        except OSError:
+            break
+    if not words:
+        return None
+    raw = struct.pack(f"<{len(words)}Q", *words)[shift : shift + 64]
+    chunk = raw.split(b"\x00", 1)[0]
+    if len(chunk) >= 3 and all((0x20 <= b <= 0x7E) or b in (9, 10, 13) for b in chunk):
+        return chunk.replace(b"\r", b"").replace(b"\n", b"\\n").replace(b"\t", b" ").decode("ascii")
+    return f"pa={pa:#x} hex:{raw[:16].hex()}"
+
+
+def parse_clhe_crashlog(raw, log, tag, devmem=None, l1_pa=0):
+    """Parse an RTKit CLHE crashlog buffer and log decoded sections."""
+    if len(raw) < 0x20 or raw[0:4] != b"EHLC":
+        return False
+
+    ver, total_size, flags = struct.unpack_from("<III", raw, 4)
+    limit = min(len(raw), total_size) if total_size >= 0x20 else len(raw)
+    log.write(f"  {tag:4s} CLHE v{ver} total={total_size:#x} flags={flags:#x}")
+
+    off = 0x20
+    while off + 16 <= limit:
+        sec_tag = raw[off : off + 4][::-1].decode("ascii", "replace")
+        sflags, slen = struct.unpack_from("<II", raw, off + 8)
+        if sec_tag == "CLHE" or slen < 16 or off + slen > limit:
+            break
+        payload = raw[off + 16 : off + slen]
+        off += slen
+
+        if sec_tag == "Cver":
+            vstr = payload[16:].lstrip(b"\x00").split(b"\x00", 1)[0].decode("utf-8", "replace")
+            log.write(f"    Cver: {vstr}")
+        elif sec_tag == "Cstr":
+            msg_id = struct.unpack_from("<I", payload, 0)[0] if len(payload) >= 4 else 0
+            text = payload[4:].split(b"\x00", 1)[0].decode("utf-8", "replace")
+            log.write(f"    Cstr[{msg_id}]: {text}")
+        elif sec_tag == "Crg8" and len(payload) >= 840:
+            regs = struct.unpack_from("<31Q", payload, 8)
+            sp, pc, psr = struct.unpack_from("<3Q", payload, 256)
+            far = struct.unpack_from("<Q", payload, 816)[0]
+            esr = struct.unpack_from("<Q", payload, 832)[0]
+            log.write(
+                f"    Crg8: PC={pc:#x} LR={regs[30]:#x} SP={sp:#x} ESR={esr:#x} FAR={far:#x}",
+                to_console=True,
+                to_file=True,
+            )
+            log.write(
+                f"      x0..x3: {regs[0]:#x} {regs[1]:#x} {regs[2]:#x} {regs[3]:#x}",
+                to_console=True,
+                to_file=True,
+            )
+            log.write(
+                f"      x4..x7: {regs[4]:#x} {regs[5]:#x} {regs[6]:#x} {regs[7]:#x}",
+                to_console=True,
+                to_file=True,
+            )
+            log.write(
+                f"      x8..x11: {regs[8]:#x} {regs[9]:#x} {regs[10]:#x} {regs[11]:#x}",
+                to_console=True,
+                to_file=True,
+            )
+            x1_str = peek_fw_string(devmem, l1_pa, regs[1])
+            if x1_str is not None:
+                log.write(f"      x1_str: {x1_str}", to_console=True, to_file=True)
+            log.write(f"      PSR={psr:#x}", to_console=False, to_file=True)
+            for base_i in range(0, 31, 4):
+                chunk = " ".join(
+                    f"x{i}={regs[i]:#018x}" for i in range(base_i, min(31, base_i + 4))
+                )
+                log.write(f"      {chunk}", to_console=False, to_file=True)
+        elif sec_tag == "Ccst" and len(payload) >= 8:
+            task = struct.unpack_from("<I", payload, 0)[0]
+            n_stk = (len(payload) - 8) // 8
+            raw_stk = struct.unpack_from(f"<{n_stk}Q", payload, 8) if n_stk > 0 else ()
+            stk = []
+            for v in raw_stk:
+                if v == 0:
+                    break
+                stk.append(v)
+            top6 = " ".join(f"{v:#x}" for v in stk[:6])
+            log.write(f"    Ccst[task={task}]: {top6}" + (" ..." if len(stk) > 6 else ""), to_console=True, to_file=False)
+            all_stk = " ".join(f"{v:#x}" for v in stk)
+            log.write(f"    Ccst[task={task}]: {all_stk}", to_console=False, to_file=True)
+        elif sec_tag == "CasC" and len(payload) >= 48:
+            vals = struct.unpack_from("<6Q", payload, 0)
+            has_nz = any(v != 0 for v in vals)
+            names = ("l2c_sts", "l2c_adr", "l2c_inf", "lsu_sts", "fed_sts", "mmu_sts")
+            desc = " ".join(f"{k}={v:#x}" for k, v in zip(names, vals))
+            log.write(f"    CasC: {desc}", to_console=has_nz, to_file=True)
+        elif sec_tag == "Cmbx" and len(payload) >= 28:
+            mtype, _, midx = struct.unpack_from("<3I", payload, 16)
+            cnt = (len(payload) - 28) // 24
+            msgs = []
+            for i in range(max(0, cnt - 6), cnt):
+                ep, msg, ts = struct.unpack_from("<QQI", payload, 28 + i * 24)
+                msgs.append(f"#{i}@{ts:#x}:ep={ep:#x}:{msg:#x}")
+            log.write(f"    Cmbx(type={mtype},idx={midx},cnt={cnt}): " + " | ".join(msgs), to_console=False, to_file=True)
+        else:
+            log.write(f"    {sec_tag}: flags={sflags:#x} len={slen}", to_console=False, to_file=True)
+
+    return True
+
+
+def inspect_crashlog(devmem, log, tag, base, l1_pa=0):
+    chunks = []
+    nz = 0
+    ps = devmem.page_size
+    try:
+        for off in range(0, CRASHLOG_SIZE, ps):
+            page = devmem.read_page_bytes(base + off)
+            chunks.append(page)
+            words = struct.unpack("<" + "Q" * (ps // 8), page)
+            nz += sum(1 for v in words if v != 0)
+    except OSError as e:
+        log.write(f"  {tag:4s} crashlog @ {base:#x}: ERR {errno.errorcode.get(e.errno, e.errno)}")
+        return
+
+    raw = b"".join(chunks)
+    if nz == 0:
+        log.write(f"  {tag:4s} clog @ {base:#x}: empty (0/{CRASHLOG_SIZE // 8})")
+        return
+    if parse_clhe_crashlog(raw, log, tag, devmem=devmem, l1_pa=l1_pa):
+        return
+    all_words = struct.unpack("<" + "Q" * (len(raw) // 8), raw)
+    if all(w == 0xEFEFEFEFEFEFEFEF for w in all_words):
+        log.write(f"  {tag:4s} clog @ {base:#x}: unwritten (0xef fill)")
+        return
+    log.write(f"  {tag:4s} clog @ {base:#x}: non-CLHE nz={nz}/{CRASHLOG_SIZE // 8} w0={all_words[0]:#x}")
+
+
+def _log_page_diff(log, label, pa, raw, expected=None):
+    expected = expected or {}
+    words = struct.unpack("<" + "Q" * (len(raw) // 8), raw)
+    nz = [(i * 8, v) for i, v in enumerate(words) if v != 0]
+    changed = [(o, v) for o, v in nz if expected.get(o, 0) != v]
+    for o, exp_v in expected.items():
+        cur_v = words[o // 8]
+        if cur_v == 0 and exp_v != 0:
+            changed.append((o, 0))
+    sample = ", ".join(f"+{o:#x}={v:#x}" for o, v in (changed[:4] if changed else nz[:4]))
+    log.write(
+        f"  {label:9s} @ {pa:#x}: nz={len(nz)} chg={len(changed)}" + (f" | {sample}" if sample else ""),
+        to_console=True,
+        to_file=False,
+    )
+    log.write(f"  {label:9s} @ {pa:#x}: nz={len(nz)} chg={len(changed)}", to_console=False, to_file=True)
+    for o, v in nz[:32]:
+        mark = "*" if expected.get(o, 0) != v else " "
+        log.write(f"   {mark}+{o:#06x}: {v:#018x}", to_console=False, to_file=True)
+
+
+def inspect_page_changes(devmem, log, label, base, expected=None):
+    try:
+        raw = devmem.read_page_bytes(base)
+    except OSError as e:
+        log.write(f"  {label:9s} @ {base:#x}: ERR {errno.errorcode.get(e.errno, e.errno)}")
+        return
+    _log_page_diff(log, label, base, raw, expected)
+
+
+def inspect_ram_page_changes(ram, idx, log, label, expected=None):
+    _log_page_diff(log, label, ram.page_pa(idx), ram.read_page_bytes(idx), expected)
+
+
+def inspect_ram_region_changes(ram, start_idx, n_pages, log, label, exp_pages_map=None):
+    exp_pages_map = exp_pages_map or {}
+    nz_cnt = 0
+    changed = []
+    is_ring = label.startswith("CH") and "RING" in label
+    ring_chunks = []
+
+    for p in range(n_pages):
+        raw = ram.read_page_bytes(start_idx + p)
+        exp_raw = exp_pages_map.get(p)
+        if exp_raw is None and raw == ZERO_PAGE:
+            continue
+        words = struct.unpack("<" + "Q" * (len(raw) // 8), raw)
+        exp_words = struct.unpack("<" + "Q" * (len(exp_raw) // 8), exp_raw) if exp_raw is not None else None
+        base_off = p * PAGE_SIZE_16K
+        page_changed = False
+        for i, v in enumerate(words):
+            exp_v = exp_words[i] if exp_words is not None else 0
+            if v != 0:
+                nz_cnt += 1
+            if v != exp_v:
+                changed.append((base_off + i * 8, v))
+                page_changed = True
+        if is_ring and page_changed:
+            ring_chunks.append(raw)
+
+    is_iomap = label in ("IOMAP_DUMMY", "IOMAP_SINK", "IOMAP_HI")
+    slot_counts = {}
+    if is_iomap and changed:
+        for o, _ in changed:
+            s = o // PAGE_SIZE_16K
+            if label == "IOMAP_HI":
+                hs = HI_SLOTS[s // HI_PAGES]
+                s = f"{hs}p{HI_FIRST[hs] + s % HI_PAGES}"
+            slot_counts[s] = slot_counts.get(s, 0) + 1
+    slots_desc = ", ".join(f"{s}:{cnt}" for s, cnt in sorted(slot_counts.items()))
+    log.write(
+        f"  {label:16s} ({n_pages}p, PA={ram.page_pa(start_idx):#x}): nz={nz_cnt} chg={len(changed)}"
+        + (f" slots={{{slots_desc}}}" if slots_desc else ""),
+        to_console=False,
+        to_file=True,
+    )
+    max_file_entries = (512 if label == "IOMAP_HI" else 96) if is_iomap else 32
+    for o, v in changed[:max_file_entries]:
+        if label == "IOMAP_DUMMY":
+            log.write(
+                f"    *slot{o // PAGE_SIZE_16K}+{o % PAGE_SIZE_16K:#06x} (+{o:#06x}): {v:#018x}",
+                to_console=False,
+                to_file=True,
+            )
+        elif label == "IOMAP_SINK":
+            log.write(
+                f"    *slot{o // PAGE_SIZE_16K}+hi+{o % PAGE_SIZE_16K:#06x} (+{o:#06x}): {v:#018x}",
+                to_console=False,
+                to_file=True,
+            )
+        elif label == "IOMAP_HI":
+            hs = HI_SLOTS[o // (HI_PAGES * PAGE_SIZE_16K)]
+            woff = HI_FIRST[hs] * PAGE_SIZE_16K + o % (HI_PAGES * PAGE_SIZE_16K)
+            log.write(f"    *slot{hs}+{woff:#07x}: {v:#018x}", to_console=False, to_file=True)
+        else:
+            log.write(f"    *+{o:#06x}: {v:#018x}", to_console=False, to_file=True)
+    if changed:
+        extra_con_lines = []
+        if is_iomap:
+            per_slot_first = []
+            seen_slots = set()
+            for o, v in changed:
+                s = o // PAGE_SIZE_16K
+                if s not in seen_slots:
+                    seen_slots.add(s)
+                    per_slot_first.append((s, o % PAGE_SIZE_16K, v))
+                    if len(per_slot_first) >= 8:
+                        break
+            hi_tag = "+hi" if label == "IOMAP_SINK" else ""
+            if label == "IOMAP_HI":
+                sample = ", ".join(
+                    f"s{HI_SLOTS[s // HI_PAGES]}+{(HI_FIRST[HI_SLOTS[s // HI_PAGES]] + s % HI_PAGES) * PAGE_SIZE_16K + off:#x}={v:#x}"
+                    for s, off, v in per_slot_first
+                )
+            else:
+                sample = ", ".join(f"s{s}{hi_tag}+{off:#x}={v:#x}" for s, off, v in per_slot_first)
+            prefix = f"slots={{{slots_desc}}} | " if slots_desc else ""
+        elif label == "CMDQ_CL":
+            items = [f"+{o:#x}={v:#x}" for o, v in changed[:16]]
+            sample = ", ".join(items[:4])
+            prefix = ""
+            for ci in range(4, len(items), 4):
+                extra_con_lines.append("      " + ", ".join(items[ci : ci + 4]))
+        else:
+            sample = ", ".join(f"+{o:#x}={v:#x}" for o, v in changed[:3])
+            prefix = ""
+        log.write(
+            f"  {label:16s} ({n_pages}p): chg={len(changed)} {prefix}| {sample}",
+            to_console=True,
+            to_file=False,
+        )
+        for line in extra_con_lines:
+            log.write(line, to_console=True, to_file=False)
+        if is_ring and ring_chunks:
+            raw_ring = b"".join(ring_chunks)
+            con_max = 240 if label.startswith("CH1D0_RING_") else 160
+            file_max = 4096 if label.startswith("CH1D0_RING_") else 1024
+            s_con = extract_ascii(raw_ring, min_len=4 if label.startswith("CH1D0_RING_") else 5, max_chars=con_max)
+            s_file = extract_ascii(raw_ring, min_len=4, max_chars=file_max)
+            if s_con:
+                log.write(f"    ascii: {s_con}", to_console=True, to_file=False)
+            if s_file:
+                log.write(f"    ascii: {s_file}", to_console=False, to_file=True)
+    return len(changed)
+
+
+def submit_devctrl_init(ram, exp_pages, tag, msg_type, slot=0):
+    """Write a 64-byte DC_Init message to CH1A0 DevCtrl ring slot and bump WRITE_PTR."""
+    st_idx = RAM_REGIONS_MAP[f"CH1A0_STATE_{tag}"][0]
+    rb_idx = RAM_REGIONS_MAP[f"CH1A0_RING_{tag}"][0]
+    msg_off = slot * 0x40
+    ram.write_bytes(rb_idx, msg_off, b"\x00" * 0x40)
+    ram.write32(rb_idx, msg_off, msg_type)
+    ram.write32(st_idx, CH_STATE_WRITE_PTR, slot + 1)
+    exp_pages[f"CH1A0_RING_{tag}"] = {0: ram.read_page_bytes(rb_idx)}
+    exp_pages[f"CH1A0_STATE_{tag}"] = {0: ram.read_page_bytes(st_idx)}
+
+
+def init_cmdq_cl(ram, va, exp_pages):
+    """Populate 9-page CMDQ_CL: 32 KiB CommandQueueInfo (p0..p1), WorkCommandCP (p7), MicroSequence (p8)."""
+    cmdq_idx = RAM_REGIONS_MAP["CMDQ_CL"][0]
+    cmdq_va = va["CMDQ_CL"]
+    # Pages 0..1 (+0x0000..+0x7fff): 32 KiB CommandQueueInfo (G17 -8B shifted priority/mask/context layout)
+    ram.write64(cmdq_idx, 0x00, cmdq_va + 0x8000)   # pointers_addr (p2)
+    ram.write64(cmdq_idx, 0x08, cmdq_va + 0xC000)   # rb_addr (p3)
+    ram.write64(cmdq_idx, 0x10, cmdq_va + 0x10000)  # job_list_addr (p4)
+    ram.write32(cmdq_idx, 0x24, 0xFFFFFFFF)         # event_id = -1
+    ram.write64(cmdq_idx, 0x30, 0xFFFFFFFFFFFF0000) # priority mask (G17 +0x30)
+    ram.write32(cmdq_idx, 0x38, 1)                  # unk_40 (shifted -8)
+    ram.write32(cmdq_idx, 0x40, 1)                  # prio5 (shifted -8)
+    ram.write32(cmdq_idx, 0x44, 0xFFFFFFFF)         # unk_4c = -1
+    ram.write32(cmdq_idx, 0x48, 1)                  # uuid
+    ram.write32(cmdq_idx, 0x4C, 0xFFFFFFFF)         # unk_54 = -1
+    ram.write64(cmdq_idx, 0x98, cmdq_va + 0x18000)  # gpu_context_addr (p6, G17 +0x98)
+    ram.write64(cmdq_idx, 0xA0, cmdq_va + 0x18000)  # compat fallback
+    ram.write64(cmdq_idx, 0xA8, cmdq_va + 0x18000)  # compat fallback
+
+    # Page 2 (+0x8000): CommandQueuePointers (rb_size set here; cpu_wptr set per slot)
+    ram.write32(cmdq_idx + 2, 0x50, 0x100)  # rb_size = 0x100
+
+    # Page 4 (+0x10000): JobList / NotifierList 2-level pointer chain (pA -> pB zeroed)
+    ram.write64(cmdq_idx + 4, 0x00, cmdq_va + 0x10100)   # pA
+    ram.write64(cmdq_idx + 4, 0x08, cmdq_va + 0x10300)   # pC
+    ram.write64(cmdq_idx + 4, 0x10, cmdq_va + 0x10400)   # pD
+    ram.write64(cmdq_idx + 4, 0x18, cmdq_va + 0x10500)   # pE
+    ram.write64(cmdq_idx + 4, 0x108, cmdq_va + 0x10200)  # pA + 0x08 -> pB (zeroed u32 at +0x00)
+    ram.write64(cmdq_idx + 4, 0x110, cmdq_va + 0x10600)  # pA + 0x10 -> clean zeroed target
+    ram.write64(cmdq_idx + 4, 0x118, cmdq_va + 0x10700)  # pA + 0x18 -> clean zeroed target
+    ram.write64(cmdq_idx + 4, 0x308, cmdq_va + 0x10800)  # pC + 0x08 -> pB_clean (zeroed u32 at +0x00)
+    ram.write64(cmdq_idx + 4, 0x310, cmdq_va + 0x10900)  # pC + 0x10 -> clean zeroed target
+    ram.write64(cmdq_idx + 4, 0x318, cmdq_va + 0x10A00)  # pC + 0x18 -> clean zeroed target
+
+    # Page 6 (+0x18000): GPUContextData (+0x0000) and EventControl (+0x1000)
+    ram.write_bytes(cmdq_idx + 6, 0x00, b"\xff\xff")
+    ram.write_bytes(cmdq_idx + 6, 0x05, b"\x01")
+    ram.write_bytes(cmdq_idx + 6, 0x1E, b"\xff")
+    ram.write_bytes(cmdq_idx + 6, 0x23, b"\x02")
+    ram.write64(cmdq_idx + 6, 0x1000, cmdq_va + 0x19200)  # event_count_addr
+    ram.write_bytes(cmdq_idx + 6, 0x10A8, b"\xff" * 8)    # unk_buf
+
+    # Page 7 (+0x1C000): slot 0 WorkCommand with CL_PROBE_TAGS[0]
+    write_work_cmd_slot(ram, va, exp_pages, 0, CL_PROBE_TAGS[0], patch_exp=False)
+
+    # Page 8 (+0x20000): MicroSequence Write32Cmd(CMDQ_CL + 0x20800, WORK_MAGIC_VAL) + EndCmd
+    useq = struct.pack("<BBBBQI", 0x0E, 0, 0, 0x20, cmdq_va + 0x20800, WORK_MAGIC_VAL)
+    useq += struct.pack("<BBBB", 0x18, 0, 0, 0x40)
+    ram.write_bytes(cmdq_idx + 8, 0, useq)
+
+    exp_pages["CMDQ_CL"] = {p: ram.read_page_bytes(cmdq_idx + p) for p in (0, 2, 3, 4, 6, 7, 8)}
+
+
+def enqueue_tx_cl0_slot(ram, exp_pages, ring_slot, payload_bytes):
+    """Write a 24-byte (0x18) RunCmdQueueMsg at ring_slot in GFX CL_0 (slot 2) and bump WRITE_PTR."""
+    if len(payload_bytes) > TX_RING_STRIDE:
+        raise ValueError(f"TX CL_0 payload too large: {len(payload_bytes)} > {TX_RING_STRIDE}")
+    slot = 2  # CL_0 (Compute queue 0)
+    rb_pg = slot * 4  # 0x10000 / 0x4000 = 4 pages per TX queue ring
+    rb_idx = RAM_REGIONS_MAP["CH_RING_GFX"][0] + rb_pg
+    msg_off = ring_slot * TX_RING_STRIDE
+    ram.write_bytes(rb_idx, msg_off, b"\x00" * TX_RING_STRIDE)
+    ram.write_bytes(rb_idx, msg_off, payload_bytes)
+    exp_pages["CH_RING_GFX"] = {rb_pg: ram.read_page_bytes(rb_idx)}
+
+    st_idx = RAM_REGIONS_MAP["CH_STATE_GFX"][0]
+    st_off = slot * 0x200
+    ram.write32(st_idx, st_off + CH_STATE_WRITE_PTR, ring_slot + 1)
+    exp_pages["CH_STATE_GFX"] = {0: ram.read_page_bytes(st_idx)}
+
+
+def write_work_cmd_slot(ram, va, exp_pages, slot_idx, cmd_tag, patch_exp=True):
+    """Write WorkCommand (cmd_tag) at CMDQ_CL Page 7 slot_idx*0x800, set rb[slot_idx] & cpu_wptr."""
+    if not (0 <= slot_idx < 8):
+        raise ValueError(f"slot_idx out of range for 16K page: {slot_idx}")
+    cmdq_idx = RAM_REGIONS_MAP["CMDQ_CL"][0]
+    cmdq_va = va["CMDQ_CL"]
+    slot_off = slot_idx * 0x800
+    wc_va = cmdq_va + 0x1C000 + slot_off
+
+    ram.write32(cmdq_idx + 2, 0x40, slot_idx + 1)
+    ram.write64(cmdq_idx + 3, slot_idx * 8, wc_va)
+    if cmd_tag in (14, 15):
+        write_hwq_register_cmd(ram, va, exp_pages, slot_idx, patch_exp, cmd_tag)
+        return
+    ram.write32(cmdq_idx + 7, slot_off + 0x000, cmd_tag)
+    ram.write32(cmdq_idx + 7, slot_off + 0x004, 1)
+    ram.write64(cmdq_idx + 7, slot_off + 0x010, cmdq_va + 0x19000)
+    ram.write64(cmdq_idx + 7, slot_off + 0x720, wc_va + 0x20)
+    ram.write64(cmdq_idx + 7, slot_off + 0x750, cmdq_va + 0x20000)
+    ram.write32(cmdq_idx + 7, slot_off + 0x758, 20)
+
+    if patch_exp:
+        exp_map = exp_pages.setdefault("CMDQ_CL", {})
+        p2_exp = bytearray(exp_map.get(2, ZERO_PAGE))
+        struct.pack_into("<I", p2_exp, 0x40, slot_idx + 1)
+        exp_map[2] = bytes(p2_exp)
+
+        p3_exp = bytearray(exp_map.get(3, ZERO_PAGE))
+        struct.pack_into("<Q", p3_exp, slot_idx * 8, wc_va)
+        exp_map[3] = bytes(p3_exp)
+
+        p7_exp = bytearray(exp_map.get(7, ZERO_PAGE))
+        struct.pack_into("<II", p7_exp, slot_off + 0x000, cmd_tag, 1)
+        struct.pack_into("<Q", p7_exp, slot_off + 0x010, cmdq_va + 0x19000)
+        struct.pack_into("<Q", p7_exp, slot_off + 0x720, wc_va + 0x20)
+        struct.pack_into("<QI", p7_exp, slot_off + 0x750, cmdq_va + 0x20000, 20)
+        exp_map[7] = bytes(p7_exp)
+
+
+def tag15_bytes(va):
+    """0x88-byte tag-15 WorkCommand: register hardware queue slot HWQ_SLOT with ring HWQ (layout from 0x126e0)."""
+    wc = bytearray(0x88)
+    struct.pack_into("<I", wc, 0x00, 15)
+    struct.pack_into("<I", wc, 0x04, HWQ_A)
+    struct.pack_into("<Q", wc, 0x08, va["HWQ"])  # ring address (32-byte aligned)
+    # +0x10: the same ring as the firmware maps it (driver: second mapping of the ring); the firmware
+    # stores it in slot entry +0x08 and reads entry (ts & 0xff) * 0x200 on completion events (0xbfc8)
+    struct.pack_into("<Q", wc, 0x10, va["HWQ"])
+    struct.pack_into("<H", wc, 0x18, HWQ_SLOT)
+    struct.pack_into("<I", wc, 0x1A, 1)  # driver: descriptor flag; must be non-zero, else the case is skipped
+    struct.pack_into("<I", wc, 0x1E, HWQ_B_RAW)
+    struct.pack_into("<I", wc, 0x22, HWQ_PIPE)
+    struct.pack_into("<I", wc, 0x26, 0)  # no optional u64 at +0x2a
+    # v41: u64 +0x3e == -1 skips the context binding (0x135a0): otherwise the firmware flushes and
+    # reads the 0x88-byte object at ptr +0x36 (v40 crashed there with +0x3e = 0, +0x36 = NULL).
+    struct.pack_into("<Q", wc, 0x3E, 0xFFFFFFFFFFFFFFFF)
+    # v42, as the driver fills it: +0x32 context id (0), +0x46 = -1, +0x6e = 0 / +0x76 = -1 (no 0x90-byte
+    # object), +0x7e/+0x82 = -1. Zero: +0x52 (no 0x12f74 block), +0x62/+0x66 (no sgx+0xd800/0xd8f0 write),
+    # +0x6a (flag byte in the 0x5c428 slot table).
+    struct.pack_into("<I", wc, 0x46, 0xFFFFFFFF)
+    struct.pack_into("<Q", wc, 0x76, 0xFFFFFFFFFFFFFFFF)
+    struct.pack_into("<Q", wc, 0x7E, 0xFFFFFFFFFFFFFFFF)
+    return bytes(wc)
+
+
+def tag14_bytes():
+    """0x18-byte tag-14 WorkCommand: ring hardware queue slot HWQ_SLOT with HWQ_KICK_N (firmware 0x12ae8)."""
+    wc = bytearray(0x18)
+    struct.pack_into("<I", wc, 0x00, 14)
+    struct.pack_into("<H", wc, 0x04, HWQ_SLOT)
+    struct.pack_into("<H", wc, 0x06, HWQ_KICK_N)
+    return bytes(wc)
+
+
+def hwq_nop_entry(ts=HWQ_TS0):
+    """0x200-byte NOP kick entry for queue HWQ_SLOT (no parents, no event flags, zero payload)."""
+    e = bytearray(HWQ_ENTRY_STRIDE)
+    w0 = 2 | ((ts & ((1 << 40) - 1)) << 2) | ((HWQ_SLOT & 0x7F) << 42) | ((HWQ_B_RAW & 3) << 59)
+    struct.pack_into("<Q", e, 0x00, w0)
+    return bytes(e)
+
+
+def write_hwq_entries(ram, exp_pages):
+    """Fill HWQ ring entry 0 (before the tag-14 doorbell) according to HWQ_ENTRY_KIND."""
+    hwq_idx = RAM_REGIONS_MAP["HWQ"][0]
+    if HWQ_ENTRY_KIND == "nop":
+        ram.write_bytes(hwq_idx, 0, hwq_nop_entry())
+    exp_pages["HWQ"] = {0: ram.read_page_bytes(hwq_idx)}
+    return struct.unpack_from("<Q", ram.read_page_bytes(hwq_idx), 0)[0]
+
+
+def write_hwq_register_cmd(ram, va, exp_pages, slot_idx, patch_exp=True, cmd_tag=15):
+    """Place the tag-15 (register) or tag-14 (doorbell) command in CMDQ_CL Page 7 slot slot_idx."""
+    cmdq_idx = RAM_REGIONS_MAP["CMDQ_CL"][0]
+    slot_off = slot_idx * 0x800
+    wc = tag15_bytes(va) if cmd_tag == 15 else tag14_bytes()
+    ram.write_bytes(cmdq_idx + 7, slot_off, wc)
+    if patch_exp:
+        exp_map = exp_pages.setdefault("CMDQ_CL", {})
+        cmdq_va = va["CMDQ_CL"]
+        p2_exp = bytearray(exp_map.get(2, ZERO_PAGE))
+        struct.pack_into("<I", p2_exp, 0x40, slot_idx + 1)
+        exp_map[2] = bytes(p2_exp)
+        p3_exp = bytearray(exp_map.get(3, ZERO_PAGE))
+        struct.pack_into("<Q", p3_exp, slot_idx * 8, cmdq_va + 0x1C000 + slot_off)
+        exp_map[3] = bytes(p3_exp)
+        p7_exp = bytearray(exp_map.get(7, ZERO_PAGE))
+        p7_exp[slot_off : slot_off + len(wc)] = wc
+        exp_map[7] = bytes(p7_exp)
+
+
+def agx_peek(devmem):
+    """Read the AGX_PEEK_OFFS registers (read-only); unreadable ones are None."""
+    out = {}
+    for off in AGX_PEEK_OFFS:
+        try:
+            out[off] = devmem.read64(AGX_BASE_PA + off)
+        except OSError:
+            out[off] = None
+    for off in FENDER_PEEK32_OFFS:
+        try:
+            out[off] = devmem.read32(AGX_BASE_PA + off)
+        except OSError:
+            out[off] = None
+    return out
+
+
+def fender_hold(devmem, log):
+    """v48: disable dynamic Fender gating like the driver does around KSM access (sgx+0xd06030 |= 4)."""
+    pa = AGX_BASE_PA + FENDER_GATING_OFF
+    before = devmem.read32(pa)
+    devmem.write32(pa, before | 0x4)
+    after = devmem.read32(pa)
+    perf = devmem.read32(AGX_BASE_PA + 0xE01000)
+    log.write(f"  FENDER hold: +{FENDER_GATING_OFF:#x} {before:#x}->{after:#x}, GPC perf state +0xe01000={perf:#x}")
+
+
+def log_agx_peek(log, label, cur, ref=None):
+    """Log AGX register values; with ref, the console shows only the changed ones."""
+    fmt = lambda v: "n/a" if v is None else f"{v:#x}"
+    items = [f"+{o:#x}={fmt(v)}" for o, v in cur.items()]
+    log.write(f"  AGX {label}: " + ", ".join(items), to_console=False, to_file=True)
+    if ref is None:
+        nz = [f"+{o:#x}={fmt(v)}" for o, v in cur.items() if v]
+        log.write(f"  AGX {label}: nz={len(nz)} | " + ", ".join(nz[:8]), to_console=True, to_file=False)
+    else:
+        ch = [f"+{o:#x}: {fmt(ref.get(o))}->{fmt(v)}" for o, v in cur.items() if v != ref.get(o)]
+        log.write(f"  AGX {label}: changed={len(ch)}" + (" | " + ", ".join(ch) if ch else ""))
+
+
+def get_cmdq_cl_changes(ram, exp_pages):
+    """Return list of (byte_offset, qword_val) changed across all CMDQ_CL pages relative to exp_pages."""
+    cmdq_idx, n_pages, _ = RAM_REGIONS_MAP["CMDQ_CL"]
+    exp_map = exp_pages.get("CMDQ_CL", {})
+    changes = []
+    n_words = PAGE_SIZE_16K // 8
+    fmt = f"<{n_words}Q"
+    for p in range(n_pages):
+        raw = ram.read_page_bytes(cmdq_idx + p)
+        exp_raw = exp_map.get(p)
+        base_off = p * PAGE_SIZE_16K
+        if exp_raw is None:
+            if raw == ZERO_PAGE:
+                continue
+            words = struct.unpack(fmt, raw)
+            for i, v in enumerate(words):
+                if v != 0:
+                    changes.append((base_off + i * 8, v))
+        else:
+            words = struct.unpack(fmt, raw)
+            exp_words = struct.unpack(fmt, exp_raw)
+            for i, (a, b) in enumerate(zip(words, exp_words)):
+                if a != b:
+                    changes.append((base_off + i * 8, a))
+    return changes
+
+
+def count_cmdq_cl_changes(ram, exp_pages):
+    """Count changed 64-bit words across all CMDQ_CL pages relative to exp_pages."""
+    return len(get_cmdq_cl_changes(ram, exp_pages))
+
+
+def run_probe(args, log):
+    try:
+        devmem = DevMemRW()
+    except OSError as e:
+        log.write(f"ERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return 1
+
+    ram = None
+    afr_on = False
+    gfx_on = False
+    l1_idx = 2
+    wrote_l1_links = False
+    uat_written = False
+    va = {}
+    exp_pages = {}
+    agx_before = None
+    agx_last = None  # v43: previous AGX snapshot for the time series
+
+    try:
+        ram = LockedRamPages(TOTAL_RAM_PAGES)
+
+        log.write("=== 1. Power ON 0x168 AFR -> 0x16a GFX ===")
+        gpx = devmem.read32(ADDR_GPX)
+        log.write(f"  0x167 GPX @ {ADDR_GPX:#012x}: {gpx:#010x}")
+        afr_on = set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0xF, clear_reset=True)
+        if not afr_on:
+            return 1
+        gfx_on = set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0xF, clear_reset=True)
+        if not gfx_on:
+            return 1
+
+        log.write("=== 2. Boot BOTH ASCs concurrently ===")
+        counts = {}
+        ok_map = {}
+        for tag, name, base, rvbar, _, _, _ in ASCS:
+            cnt, ok = boot_asc_to_eps(devmem, log, tag, name, base, rvbar)
+            counts[tag] = cnt
+            ok_map[tag] = ok
+
+        if not ok_map["GFX"] and not ok_map["GFX1"]:
+            log.write("  NOTE: ASCs already booted (warm); reboot Linux before re-running.")
+            return 1
+
+        if args.mmio_slots is not None:
+            real_mmio_slots = parse_mmio_slots(args.mmio_slots)
+        elif args.real_mmio:
+            real_mmio_slots = DEFAULT_REAL_MMIO_SLOTS
+            if not args.no_power_mmio:
+                real_mmio_slots = tuple(sorted(set(real_mmio_slots) | set(POWER_MMIO_SLOTS)))
+        else:
+            real_mmio_slots = ()
+
+        l1_idx, linked_already = inspect_post_boot_mem(devmem, log)
+        if not args.no_agx_peek:
+            agx_before = agx_peek(devmem)
+            agx_last = agx_before
+            log_agx_peek(log, "before", agx_before)
+        if args.fw_dump:
+            try:
+                dump_fw_image(devmem, log, "GFX", SHARED_REGION_PA, args.fw_dump)
+            except OSError as e:
+                log.write(f"  FW dump GFX: cannot write {args.fw_dump}: {e}")
+        va, exp_pages, wrote_l1_links = setup_handoff_uat_and_initdata(
+            devmem,
+            ram,
+            log,
+            l1_idx,
+            linked_already,
+            ktrace=not args.no_ktrace,
+            fwlog=not args.no_fwlog,
+            real_mmio_slots=real_mmio_slots,
+        )
+        uat_written = True
+
+        log.write("=== 5. Send ep 0x20 INIT + Barrier Ack + DC_Init ===")
+        init_gfx = (0x81 << 48) | (va["INIT_GFX"] & ((1 << 44) - 1))
+        init_gfx1 = (0x81 << 48) | (va["INIT_GFX1"] & ((1 << 44) - 1))
+        if ok_map["GFX"]:
+            log.write(f"  -> GFX  ep=0x20 msg0={init_gfx:#018x}")
+            asc_send(devmem, ASCS[0][2], init_gfx, 0x20)
+        if not args.only_gfx and ok_map["GFX1"]:
+            log.write(f"  -> GFX1 ep=0x20 msg0={init_gfx1:#018x}")
+            asc_send(devmem, ASCS[1][2], init_gfx1, 0x20)
+
+        total_rx = 0
+        crash_seen = []
+        barrier_ready = set()
+        barrier_sent = False
+        barrier_sent_t = None
+        dc_gfx_sent = False
+        dc_gfx_sent_t = None
+        dc_gfx1_sent = False
+        dc_gfx1_sent_t = None
+        dc_companion_sent = False
+        dc_companion_sent_t = None
+        dc_gfx1_recheck_sent = False
+        dc_gfx1_recheck_t = None
+        gfx_kick86_sent = not args.kick_86
+        gfx_kick86_t = None
+        tx_cl0_step = 0
+        tx_cl0_last_t = None
+        prev_cmdq_map = {}
+        deadline = time.monotonic() + 2.0
+        while total_rx < 64 and time.monotonic() < deadline:
+            got_any = False
+            for tag, _, base, _, _, _, _ in ASCS:
+                ctrl = devmem.read32(base + ASC_MBOX_I2A_CONTROL)
+                if not (ctrl & ASC_MBOX_CONTROL_EMPTY):
+                    got_any = True
+                    msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
+                    msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
+                    counts[tag] += 1
+                    total_rx += 1
+                    log_rx(log, tag, counts[tag], msg0, msg1)
+                    ep = msg1 & 0xFF
+                    if ep == 1:
+                        crash_seen.append(tag)
+                    elif ep == 32 and ((msg0 >> 48) & 0x3F) == 0x9:
+                        barrier_ready.add(tag)
+            if (
+                not args.no_barrier_ack
+                and not args.only_gfx
+                and not barrier_sent
+                and not crash_seen
+                and barrier_ready == {"GFX", "GFX1"}
+            ):
+                log.write(f"  -> GFX  ep=0x21 msg0={BARRIER_ACK_MSG0:#018x} (BARRIER_ACK)")
+                asc_send(devmem, ASCS[0][2], BARRIER_ACK_MSG0, 0x21)
+                log.write(f"  -> GFX1 ep=0x21 msg0={BARRIER_ACK_MSG0:#018x} (BARRIER_ACK)")
+                asc_send(devmem, ASCS[1][2], BARRIER_ACK_MSG0, 0x21)
+                barrier_sent = True
+                barrier_sent_t = time.monotonic()
+                deadline = barrier_sent_t + 2.0
+            if (
+                not args.no_dc_init
+                and barrier_sent
+                and not dc_gfx_sent
+                and not crash_seen
+                and (time.monotonic() - barrier_sent_t >= 0.3)
+            ):
+                submit_devctrl_init(ram, exp_pages, "GFX", DC_INIT_TYPE_GFX)
+                log.write(
+                    f"  -> GFX  ep=0x21 msg0={DEVCTRL_DOORBELL_MSG0:#018x} (DC_Init type={DC_INIT_TYPE_GFX:#x})"
+                )
+                asc_send(devmem, ASCS[0][2], DEVCTRL_DOORBELL_MSG0, 0x21)
+                dc_gfx_sent = True
+                dc_gfx_sent_t = time.monotonic()
+                deadline = dc_gfx_sent_t + 2.0
+            if dc_gfx_sent and not dc_gfx1_sent and not crash_seen:
+                gfx_r = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX"][0], CH_STATE_READ_PTR)
+                if gfx_r >= 1 or (time.monotonic() - dc_gfx_sent_t >= 0.5):
+                    submit_devctrl_init(ram, exp_pages, "GFX1", DC_INIT_TYPE_GFX1)
+                    log.write(
+                        f"  -> GFX1 ep=0x21 msg0={DEVCTRL_DOORBELL_MSG0:#018x} "
+                        f"(DC_Init type={DC_INIT_TYPE_GFX1:#x}, gfx_r={gfx_r}) + GFX ring"
+                    )
+                    asc_send(devmem, ASCS[1][2], DEVCTRL_DOORBELL_MSG0, 0x21)
+                    asc_send(devmem, ASCS[0][2], DEVCTRL_DOORBELL_MSG0, 0x21)
+                    dc_gfx1_sent = True
+                    dc_gfx1_sent_t = time.monotonic()
+                    deadline = dc_gfx1_sent_t + 1.5
+            if (
+                dc_gfx1_sent
+                and not dc_companion_sent
+                and not crash_seen
+                and (time.monotonic() - dc_gfx1_sent_t >= 0.3)
+            ):
+                gfx1_r = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX1"][0], CH_STATE_READ_PTR)
+                if gfx1_r == 0:
+                    submit_devctrl_init(ram, exp_pages, "GFX", DC_COMPANION_TYPE_GFX, slot=1)
+                    log.write(
+                        f"  -> GFX  ep=0x21 msg0={DEVCTRL_DOORBELL_MSG0:#018x} "
+                        f"(DC type={DC_COMPANION_TYPE_GFX:#x} companion, gfx1_r={gfx1_r})"
+                    )
+                    asc_send(devmem, ASCS[0][2], DEVCTRL_DOORBELL_MSG0, 0x21)
+                    dc_companion_sent_t = time.monotonic()
+                    deadline = dc_companion_sent_t + 1.5
+                dc_companion_sent = True
+            if (
+                dc_companion_sent
+                and dc_companion_sent_t is not None
+                and not dc_gfx1_recheck_sent
+                and not crash_seen
+            ):
+                gfx_r = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX"][0], CH_STATE_READ_PTR)
+                if gfx_r >= 2 or (time.monotonic() - dc_companion_sent_t >= 0.3):
+                    b0_e718 = ram.read32(
+                        RAM_REGIONS_MAP["EXTRA_B0_GFX"][0] + (0xE718 // PAGE_SIZE_16K),
+                        0xE718 % PAGE_SIZE_16K,
+                    )
+                    log.write(
+                        f"  -> GFX1 ep=0x21 msg0={DEVCTRL_DOORBELL_MSG0:#018x} "
+                        f"(post-0x3c ring, gfx_r={gfx_r}, e718={b0_e718:#x})"
+                    )
+                    asc_send(devmem, ASCS[1][2], DEVCTRL_DOORBELL_MSG0, 0x21)
+                    dc_gfx1_recheck_sent = True
+                    dc_gfx1_recheck_t = time.monotonic()
+                    if not args.kick_86:
+                        gfx_kick86_t = dc_gfx1_recheck_t
+                    deadline = dc_gfx1_recheck_t + 1.2
+            if (
+                dc_gfx1_recheck_sent
+                and not gfx_kick86_sent
+                and not crash_seen
+                and (time.monotonic() - dc_gfx1_recheck_t >= 0.25)
+            ):
+                kick86_msg0 = KICK_FW_MSG0 | (va["BUF_86"] & ((1 << 44) - 1))
+                log.write(f"  -> GFX  ep=0x21 msg0={kick86_msg0:#018x} (GFX 0x86 BUF_86)")
+                asc_send(devmem, ASCS[0][2], kick86_msg0, 0x21)
+                gfx_kick86_t = time.monotonic()
+                deadline = gfx_kick86_t + 0.9
+                gfx_kick86_sent = True
+            cl0_ref_t = gfx_kick86_t if tx_cl0_step == 0 else tx_cl0_last_t
+            cl0_wait = 0.25
+            if (
+                dc_gfx1_recheck_sent
+                and gfx_kick86_sent
+                and cl0_ref_t is not None
+                and not args.no_tx_cl
+                and not crash_seen
+                and tx_cl0_step <= len(CL_PROBE_TAGS)
+                and (time.monotonic() - cl0_ref_t >= cl0_wait)
+            ):
+                if tx_cl0_step == 0:
+                    init_cmdq_cl(ram, va, exp_pages)
+                    t_val = CL_PROBE_TAGS[0]
+                    payload0 = struct.pack("<IIQIHH", 0, 0, va["CMDQ_CL"], 2, 1, 0)
+                    enqueue_tx_cl0_slot(ram, exp_pages, 0, payload0)
+                    log.write(
+                        f"  -> GFX  ep=0x21 msg0={TX_CL0_DOORBELL_MSG0:#018x} (TX CL_0 s0 tag={t_val})"
+                    )
+                    asc_send(devmem, ASCS[0][2], TX_CL0_DOORBELL_MSG0, 0x21)
+                    tx_cl0_last_t = time.monotonic()
+                    deadline = tx_cl0_last_t + 0.6
+                    tx_cl0_step = 1
+                else:
+                    cur_changes = get_cmdq_cl_changes(ram, exp_pages)
+                    delta = [(o, v) for o, v in cur_changes if prev_cmdq_map.get(o) != v]
+                    prev_cmdq_map = dict(cur_changes)
+                    magic_now = ram.read32(RAM_REGIONS_MAP["CMDQ_CL"][0] + 8, 0x800)
+                    cl0_r = ram.read32(
+                        RAM_REGIONS_MAP["CH_STATE_GFX"][0], 2 * 0x200 + CH_STATE_READ_PTR
+                    )
+                    cmdq_p2 = RAM_REGIONS_MAP["CMDQ_CL"][0] + 2
+                    rptr = ram.read32(cmdq_p2, 0x00)
+                    rptr2 = ram.read32(cmdq_p2, 0x10)
+                    rptr4 = ram.read32(cmdq_p2, 0x30)
+                    done_tag = CL_PROBE_TAGS[tx_cl0_step - 1]
+                    delta_str = ", ".join(f"+{o:#x}={v:#x}" for o, v in delta[:4])
+                    log.write(
+                        f"  after tag={done_tag}: cl0_r={cl0_r} rptr={rptr}/{rptr2}/{rptr4} "
+                        f"chg={len(cur_changes)} magic={magic_now:#x}"
+                        + (f" | {delta_str}" if delta_str else "")
+                    )
+                    if agx_last is not None:
+                        cur_agx = agx_peek(devmem)
+                        log_agx_peek(log, f"after tag={done_tag}", cur_agx, agx_last)
+                        agx_last = cur_agx
+                    if magic_now != 0:
+                        log.write(
+                            f"  (TX CL_0 stopped after tag={done_tag}: magic={magic_now:#010x})"
+                        )
+                        tx_cl0_step = len(CL_PROBE_TAGS) + 1
+                    elif tx_cl0_step < len(CL_PROBE_TAGS):
+                        t_val = CL_PROBE_TAGS[tx_cl0_step]
+                        if t_val == 14:
+                            if FENDER_HOLD:
+                                fender_hold(devmem, log)
+                            hwq_w0 = write_hwq_entries(ram, exp_pages)
+                            log.write(
+                                f"  HWQ entry 0 ({HWQ_ENTRY_KIND}): w0={hwq_w0:#018x}, tag 14 n={HWQ_KICK_N}"
+                            )
+                        write_work_cmd_slot(ram, va, exp_pages, tx_cl0_step, t_val, patch_exp=True)
+                        payload = struct.pack(
+                            "<IIQIHH", tx_cl0_step, 0, va["CMDQ_CL"], 2, tx_cl0_step + 1, 0
+                        )
+                        enqueue_tx_cl0_slot(ram, exp_pages, tx_cl0_step, payload)
+                        log.write(
+                            f"  -> GFX  ep=0x21 msg0={TX_CL0_DOORBELL_MSG0:#018x} "
+                            f"(TX CL_0 s{tx_cl0_step} tag={t_val})"
+                        )
+                        asc_send(devmem, ASCS[0][2], TX_CL0_DOORBELL_MSG0, 0x21)
+                        tx_cl0_last_t = time.monotonic()
+                        if t_val == 14 and agx_last is not None:
+                            time.sleep(0.02)
+                            cur_agx = agx_peek(devmem)
+                            log_agx_peek(log, "tag=14 +20ms", cur_agx, agx_last)
+                            agx_last = cur_agx
+                        deadline = tx_cl0_last_t + 0.6
+                        tx_cl0_step += 1
+                    else:
+                        tx_cl0_step = len(CL_PROBE_TAGS) + 1
+                        deadline = min(deadline, time.monotonic() + 0.25)
+            if not got_any:
+                time.sleep(0.002)
+
+        log.write(f"=== 6. Post-INIT Status (rx={total_rx} crash={crash_seen}) ===")
+        for tag, _, base, _, _, _, _ in ASCS:
+            sts = devmem.read32(base + ASC_CPU_STATUS)
+            log.write(f"  {tag:4s} CPU_STS @ {base + ASC_CPU_STATUS:#012x}: {sts:#010x}")
+        gfx_r = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX"][0], CH_STATE_READ_PTR)
+        gfx_m = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX"][0], CH_STATE_MID_PTR)
+        gfx_w = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX"][0], CH_STATE_WRITE_PTR)
+        gfx1_r = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX1"][0], CH_STATE_READ_PTR)
+        gfx1_m = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX1"][0], CH_STATE_MID_PTR)
+        gfx1_w = ram.read32(RAM_REGIONS_MAP["CH1A0_STATE_GFX1"][0], CH_STATE_WRITE_PTR)
+        cl0_off = 2 * 0x200
+        cl0_r = ram.read32(RAM_REGIONS_MAP["CH_STATE_GFX"][0], cl0_off + CH_STATE_READ_PTR)
+        cl0_m = ram.read32(RAM_REGIONS_MAP["CH_STATE_GFX"][0], cl0_off + CH_STATE_MID_PTR)
+        cl0_w = ram.read32(RAM_REGIONS_MAP["CH_STATE_GFX"][0], cl0_off + CH_STATE_WRITE_PTR)
+        log.write(
+            f"  DevCtrl CH1A0: GFX(r={gfx_r}, m={gfx_m}, w={gfx_w}) GFX1(r={gfx1_r}, m={gfx1_m}, w={gfx1_w}) "
+            f"CL0(r={cl0_r}, m={cl0_m}, w={cl0_w})"
+        )
+        if "CMDQ_CL" in exp_pages:
+            cmdq_chg_final = count_cmdq_cl_changes(ram, exp_pages)
+            magic_out = ram.read32(RAM_REGIONS_MAP["CMDQ_CL"][0] + 8, 0x800)
+            if cmdq_chg_final or magic_out:
+                log.write(f"  CMDQ_CL: chg={cmdq_chg_final} magic@+0x20800={magic_out:#010x}")
+        rx_nonzero = []
+        rx_all = []
+        for tag in ("GFX", "GFX1"):
+            for ch in ("CH1C0", "CH1D0", "CH1E0", "CH1F0"):
+                st_idx = RAM_REGIONS_MAP[f"{ch}_STATE_{tag}"][0]
+                r_p = ram.read32(st_idx, CH_STATE_READ_PTR)
+                m_p = ram.read32(st_idx, CH_STATE_MID_PTR)
+                w_p = ram.read32(st_idx, CH_STATE_WRITE_PTR)
+                item = f"{tag}/{ch}({r_p},{m_p},{w_p})"
+                rx_all.append(item)
+                if r_p or m_p or w_p:
+                    rx_nonzero.append(item)
+        if rx_nonzero:
+            log.write("  RX states: " + " ".join(rx_nonzero))
+        else:
+            log.write("  RX states: all 0 (" + " ".join(rx_all) + ")", to_console=False, to_file=True)
+        fsts = devmem.read64(MMU_FSTS)
+        fadr = devmem.read64(MMU_FADR)
+        serr = devmem.read32(SAPT_ERR)
+        saxi = devmem.read32(SAPT_AXI)
+        salo = devmem.read32(SAPT_ALO)
+        sahi = devmem.read32(SAPT_AHI)
+        log.write(f"  MMU_FSTS={fsts:#018x} MMU_FADR={fadr:#018x}")
+        if agx_before is not None:
+            log_agx_peek(log, "after", agx_peek(devmem), agx_before)
+        if args.power_peek:
+            vals = []
+            for pa, label in POWER_PEEK:
+                try:
+                    vals.append(f"{label}={devmem.read32(pa):#x}")
+                except OSError:
+                    vals.append(f"{label}=n/a")
+            log.write("  POWER peek: " + ", ".join(vals))
+        sapt_extra = ""
+        if serr & 0x80000000:
+            saddr = ((sahi & 0x3FF) << 32) | salo
+            ssid = (saxi >> 24) & 0xF
+            sapt_extra = f" FAULT sid={ssid} addr={saddr:#x}"
+        log.write(
+            f"  SAPT_ERR={serr:#010x} AXI={saxi:#010x} ALO={salo:#010x} AHI={sahi:#010x}{sapt_extra}"
+        )
+    finally:
+        log.write("=== 7. Halt ASCs & Power OFF ===")
+        if gfx_on:
+            for tag, _, base, _, _, _, _ in ASCS:
+                try:
+                    halt_asc(devmem, base)
+                except Exception as e:
+                    log.write(f"  halt {tag} ERROR: {e}")
+            try:
+                set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x16a GFX power-off ERROR: {e}")
+        if afr_on:
+            try:
+                set_pmgr_state(devmem, log, "0x168 AFR", ADDR_AFR, 0x0, clear_reset=False)
+            except Exception as e:
+                log.write(f"  0x168 AFR power-off ERROR: {e}")
+
+        try:
+            log.write("=== 8. Post-INIT Memory Peek & CLHE Crashlogs ===")
+            for tag, _, _, _, clog_base, _, _ in ASCS:
+                l1_pa = SHARED_REGION_PA if tag == "GFX" else SHARED_REGION_PA + 16 * PAGE_SIZE_16K
+                inspect_crashlog(devmem, log, tag, clog_base, l1_pa=l1_pa)
+            if args.fw_dump_post:
+                try:
+                    post = dump_fw_image(devmem, log, "GFX post", SHARED_REGION_PA, args.fw_dump_post)
+                    if post:
+                        log_fw_globals(log, post)
+                except OSError as e:
+                    log.write(f"  FW dump GFX post: cannot write {args.fw_dump_post}: {e}")
+            if uat_written and ram is not None:
+                uat_geom = build_uat_geometry_block()
+                geom_words = struct.unpack("<" + "Q" * (len(uat_geom) // 8), uat_geom)
+                exp_base = {0x00: INITDATA_MAGIC, 0x28: INITDATA_CONST28}
+                for gi, gw in enumerate(geom_words):
+                    if gw != 0:
+                        exp_base[0x30 + gi * 8] = gw
+                exp_gfx = {
+                    **exp_base,
+                    0x08: va["REG_A"],
+                    0x18: va["REG_B_GFX"],
+                    0x20: va["REG_C"],
+                    0xA8: va["FWSTS_GFX"],
+                    0xB0: va["EXTRA_B0_GFX"],
+                }
+                exp_gfx1 = {
+                    **exp_base,
+                    0x08: va["REG_A"],
+                    0x18: va["REG_B_GFX1"],
+                    0x20: va["REG_C"],
+                    0xA8: va["FWSTS_GFX1"],
+                    0xB8: va["EXTRA_B8_GFX1"],
+                    0xC0: va["EXTRA_C0_GFX1"],
+                }
+                inspect_ram_page_changes(ram, IDX_INIT_GFX, log, "INIT_GFX", exp_gfx)
+                inspect_ram_page_changes(ram, IDX_INIT_GFX1, log, "INIT_GFX1", exp_gfx1)
+                unchanged_labels = []
+                for rlabel, sidx, npg, _ in RAM_REGION_LAYOUT:
+                    if inspect_ram_region_changes(ram, sidx, npg, log, rlabel, exp_pages.get(rlabel)) == 0:
+                        unchanged_labels.append(rlabel)
+                for rlabel, sidx, npg in (
+                    ("IOMAP_DUMMY", IDX_IOMAP_P0, IOMAP_SLOT_COUNT),
+                    ("IOMAP_SINK", IDX_IOMAP_SINK, IOMAP_SLOT_COUNT),
+                    ("IOMAP_HI", IDX_IOMAP_HI, len(HI_SLOTS) * HI_PAGES),
+                ):
+                    if inspect_ram_region_changes(ram, sidx, npg, log, rlabel, exp_pages.get(rlabel)) == 0:
+                        unchanged_labels.append(rlabel)
+                total_subregions = len(RAM_REGION_LAYOUT) + 3
+                if unchanged_labels:
+                    log.write(
+                        f"  unchanged subregions: {len(unchanged_labels)}/{total_subregions}",
+                        to_console=True,
+                        to_file=False,
+                    )
+                    log.write(
+                        f"  unchanged subregions ({len(unchanged_labels)}/{total_subregions}): "
+                        + ", ".join(unchanged_labels),
+                        to_console=False,
+                        to_file=True,
+                    )
+                inspect_page_changes(devmem, log, "HANDOFF", HANDOFF_PA)
+                inspect_page_changes(devmem, log, "SHARED_L2", SHARED_L2_PA)
+                inspect_page_changes(devmem, log, "TTBAT", TTBAT_PA)
+                if not args.keep_uat:
+                    cleanup_uat(devmem, log, l1_idx, wrote_l1_links)
+        finally:
+            if ram is not None:
+                ram.close()
+            devmem.close()
+
+    return 0
+
+
+def main():
+    global HWQ_KICK_N, HWQ_ENTRY_KIND, FENDER_HOLD
+    parser = argparse.ArgumentParser(
+        description="G17 UAT + dual-ASC ep 0x20 InitData + Barrier Ack + DC_Init + TX CL_0 probe v48"
+    )
+    parser.add_argument("--only-gfx", action="store_true", help="Send ep 0x20 INIT only to gfx-asc (not gfx1-asc)")
+    parser.add_argument(
+        "--no-barrier-ack",
+        action="store_true",
+        help="Do not send ep 0x21 0x89<<48 dual-ASC barrier release after receiving both ep=32 type=0x9 msgs",
+    )
+    parser.add_argument(
+        "--no-dc-init",
+        action="store_true",
+        help="Do not submit DC_Init (0x15/0x2a) on CH1A0 DevCtrl + ep 0x21 doorbell after barrier ack",
+    )
+    parser.add_argument(
+        "--no-fwlog",
+        action="store_true",
+        help="Do not set SUB200_GFX/GFX1 +0x00=0x7ff and +0x04=1 to enable FWLog output",
+    )
+    parser.add_argument(
+        "--no-ktrace",
+        action="store_true",
+        help="Do not enable firmware ktrace in REG_C (+0x00 = 0xffffffff)",
+    )
+    parser.add_argument(
+        "--no-tx-cl",
+        action="store_true",
+        help="Do not submit GFX TX CL_0 Compute RunCmdQueueMsg probe",
+    )
+    parser.add_argument(
+        "--kick-86",
+        action="store_true",
+        help="Also send ep 0x21 0x86<<48|BUF_86_FWVA probe to GFX before TX CL_0",
+    )
+    parser.add_argument(
+        "--real-mmio",
+        action="store_true",
+        help="Map 13 static sgx/sapt MMIO slots (17,31,33,34,36,37,38,39,40,42,48,50,53) via PTE_FW_MMIO instead of RAM shadow (overridden by --mmio-slots)",
+    )
+    parser.add_argument(
+        "--no-fender-hold",
+        action="store_true",
+        help="Do not set sgx+0xd06030 bit 2 (disable dynamic Fender gating) before the tag-14 doorbell (= v47)",
+    )
+    parser.add_argument(
+        "--no-power-mmio",
+        action="store_true",
+        help="With --real-mmio, keep the v44 power/DVFM slots (20,23,24,46) as RAM dummies (= v43)",
+    )
+    parser.add_argument(
+        "--power-peek",
+        action="store_true",
+        help="After the run, read the AFR/DVFM registers the firmware writes (u32, from Linux)",
+    )
+    parser.add_argument(
+        "--mmio-slots",
+        default=None,
+        help="Comma-separated REAL_MMIO_SLOTS indices to map via PTE_FW_MMIO (or 'none'); overrides --real-mmio",
+    )
+    parser.add_argument(
+        "--fw-dump",
+        default=FW_DUMP_DEFAULT,
+        help=f"Copy the GFX firmware image (VA {FW_VA_BASE:#x}.., up to 2 MiB) to this file (default {FW_DUMP_DEFAULT})",
+    )
+    parser.add_argument("--no-fw-dump", dest="fw_dump", action="store_const", const=None, help="Skip the firmware dump")
+    parser.add_argument(
+        "--hwq-kick",
+        type=int,
+        default=HWQ_KICK_N,
+        help=f"n in the tag-14 doorbell for hardware queue slot {HWQ_SLOT} (default {HWQ_KICK_N}; 0 = ring with n=0)",
+    )
+    parser.add_argument(
+        "--hwq-entry",
+        choices=("nop", "zero"),
+        default=HWQ_ENTRY_KIND,
+        help=f"HWQ ring entry 0 before the tag-14 doorbell (default {HWQ_ENTRY_KIND}; zero = v41 behaviour)",
+    )
+    parser.add_argument("--no-agx-peek", action="store_true", help="Do not read AGX registers (sgx+0x21000..)")
+    parser.add_argument(
+        "--fw-dump-post",
+        default=FW_DUMP_POST_DEFAULT,
+        help=f"Copy the GFX firmware image again after INIT + commands (default {FW_DUMP_POST_DEFAULT})",
+    )
+    parser.add_argument(
+        "--no-fw-dump-post", dest="fw_dump_post", action="store_const", const=None, help="Skip the post-run dump"
+    )
+    parser.add_argument("--keep-uat", action="store_true", help="Do not zero UAT slot 0 / handoff / SHARED_L2 on exit")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+    if not 0 <= args.hwq_kick <= 0xFFFF:
+        parser.error("--hwq-kick must be 0..65535")
+    HWQ_KICK_N = args.hwq_kick
+    HWQ_ENTRY_KIND = args.hwq_entry
+    FENDER_HOLD = not args.no_fender_hold
+
+    try:
+        parse_mmio_slots(args.mmio_slots)
+    except ValueError as e:
+        parser.error(str(e))
+
+    if os.geteuid() != 0:
+        print("This probe accesses /dev/mem and must be run as root.", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(args, log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

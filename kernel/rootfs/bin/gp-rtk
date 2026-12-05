@@ -1,0 +1,8 @@
+#!/bin/sh
+# Minimal RTKit HELLO/EPMAP probe for gfx-asc & gfx1-asc (run as: j gp-rtk)
+OUT=/root/gpu-rtkit-probe.log
+python3 /mnt/esp/j714c/gpu-rtkit-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

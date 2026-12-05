@@ -1,0 +1,6 @@
+# busybox init: report once, then a login shell on the console (tty0)
+::sysinit:/etc/rc.report
+::respawn:/bin/cttyhack /bin/sh -l
+::ctrlaltdel:/bin/reboot
+::shutdown:/bin/sync
+::restart:/bin/init

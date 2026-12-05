@@ -1,0 +1,8 @@
+#!/bin/sh
+# Two-cycle RTKit sleep/wake test for gfx-asc & gfx1-asc (run as: j gp-wake)
+OUT=/root/gpu-wake-probe.log
+python3 /mnt/esp/j714c/gpu-rtkit-probe --start-eps --clean-stop --wake-if-sleeping --twice --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

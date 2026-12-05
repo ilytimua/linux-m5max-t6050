@@ -1,0 +1,3394 @@
+diff --git a/arch/arm64/boot/dts/apple/Makefile b/arch/arm64/boot/dts/apple/Makefile
+index 69d4f0315..d4f22bb4a 100644
+--- a/arch/arm64/boot/dts/apple/Makefile
++++ b/arch/arm64/boot/dts/apple/Makefile
+@@ -3,6 +3,7 @@ dtb-$(CONFIG_ARCH_APPLE) += t8132-j604.dtb
+ dtb-$(CONFIG_ARCH_APPLE) += t8132-j623.dtb
+ dtb-$(CONFIG_ARCH_APPLE) += t8132-j624.dtb
+ dtb-$(CONFIG_ARCH_APPLE) += t8132-j713.dtb
++dtb-$(CONFIG_ARCH_APPLE) += t6050-j714c.dtb
+ dtb-$(CONFIG_ARCH_APPLE) += t8132-j715.dtb
+ dtb-$(CONFIG_ARCH_APPLE) += t8132-j773g.dtb
+ dtb-$(CONFIG_ARCH_APPLE) += s5l8960x-j71.dtb
+diff --git a/arch/arm64/boot/dts/apple/t6050-j714c.dts b/arch/arm64/boot/dts/apple/t6050-j714c.dts
+new file mode 100644
+index 000000000..a9b6c22ea
+--- /dev/null
++++ b/arch/arm64/boot/dts/apple/t6050-j714c.dts
+@@ -0,0 +1,1006 @@
++// SPDX-License-Identifier: GPL-2.0+ OR MIT
++/*
++ * Apple MacBook Pro (M5 Max), J714c — minimal bring-up tree.
++ *
++ * Only the boot CPU, timer, AIC3, uart0 and the iBoot framebuffer.
++ * No PMGR power domains on purpose: nothing gets powered down.
++ * Addresses from the iBoot ADT (results/20261022-180704-probe).
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/interrupt-controller/apple-aic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/spmi/spmi.h>
++#include <dt-bindings/phy/phy.h>
++
++/ {
++	compatible = "apple,j714c", "apple,t6050", "apple,arm-platform";
++	model = "Apple MacBook Pro (M5 Max)";
++
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &serial0;
++		keyboard = &keyboard;
++		/* m1n1 (t6050 patch) reserves the MTP firmware segments via this alias */
++		mtp = &mtp;
++	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* No stdout-path: direct boot shows the console on the framebuffer only */
++
++		framebuffer0: framebuffer@0 {
++			compatible = "apple,simple-framebuffer", "simple-framebuffer";
++			reg = <0 0 0 0>; /* To be filled by loader */
++			/* Format properties will be added by loader */
++			status = "disabled";
++		};
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++		/* To be filled by loader */
++
++		/* MTP firmware segments are added by m1n1 (asc-firmware@...) */
++
++		/*
++		 * SMP bring-up: the locked reset vector (RVBAR) of all cores is the
++		 * stage 1 m1n1 base, somewhere in here; kept mapped (j714c-smp stub).
++		 */
++		j714c-rvbar@10004000000 {
++			reg = <0x100 0x04000000 0 0x02000000>;
++		};
++	};
++
++	memory@10000000000 {
++		device_type = "memory";
++		reg = <0x100 0 0x9 0>; /* To be filled by loader */
++	};
++
++	cpus {
++		#address-cells = <2>;
++		#size-cells = <0>;
++
++		/* Boot CPU: MPIDR 0x80040000 (M core, cluster 0, core 0) */
++		cpu_m0: cpu@40000 {
++			compatible = "apple,sotra-m";
++			device_type = "cpu";
++			reg = <0x0 0x40000>;
++			enable-method = "spin-table";
++			cpu-release-addr = <0 0>; /* To be filled by loader */
++		};
++	};
++
++	timer {
++		compatible = "arm,armv8-timer";
++		interrupt-parent = <&aic>;
++		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
++		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
++			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	clkref: clock-ref {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <24000000>;
++		clock-output-names = "clkref";
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <2>;
++
++		ranges;
++		nonposted-mmio;
++
++		/* ADT /arm-io/aic: aic,3 rev 0xb, aic-iack-offset 0x40000 */
++		aic: interrupt-controller@280400000 {
++			compatible = "apple,t6050-aic3", "apple,t8122-aic3";
++			#interrupt-cells = <3>;
++			interrupt-controller;
++			reg = <0x2 0x80400000 0x0 0x1cc000>,
++			      <0x2 0x80440000 0x0 0x4000>;
++			reg-names = "core", "event";
++			/* M4+: IMP sysregs are write-locked (patches/aic_sysregs_locked.py) */
++			apple,sysregs-locked;
++		};
++
++		/*
++		 * Keyboard / trackpad: MTP coprocessor + dockchannel, modelled on t6031.
++		 * ADT: mtp 0x294600000 (irq 676-679), dart-mtp 0x294800000 (irq 659),
++		 * dockchannel-mtp 0x294b14000 / 0x294b28000.. (irq 660).
++		 */
++		mtp: mtp@294600000 {
++			compatible = "apple,t6050-mtp", "apple,t8122-rtk-helper-asc4",
++				     "apple,mtp", "apple,rtk-helper-asc4";
++			reg = <0x2 0x94600000 0x0 0x4000>,
++			      <0x2 0x94c00000 0x0 0x100000>;
++			reg-names = "asc", "sram";
++			mboxes = <&mtp_mbox>;
++			iommus = <&mtp_dart 0>;
++			/* memory-region is added by m1n1 */
++			#helper-cells = <0>;
++		};
++
++		mtp_mbox: mbox@294608000 {
++			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
++			reg = <0x2 0x94608000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 676 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 677 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 678 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 679 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "send-empty", "send-not-empty",
++					  "recv-empty", "recv-not-empty";
++			#mbox-cells = <0>;
++		};
++
++		/*
++		 * MTP and mtp-transport use ADT /arm-io/dart-mtp/mapper-mtp (reg = 0),
++		 * i.e. DART stream 0 (t6031 uses 1). DART errors go to the ADT
++		 * error-reflector, not to this DART's ERROR register.
++		 * ADT dart-mtp reg[0] (0xc000 long, +0x8000 is not a DART on t6050),
++		 * reg[1] = DAPF (only read by the debug patch).
++		 * apple,dma-range = ADT vm-base 0x10000004000 / vm-size 0xffff0000.
++		 */
++		mtp_dart: iommu@294800000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x2 0x94800000 0x0 0xc000>,
++			      <0x2 0x94810000 0x0 0x4000>;
++			apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 659 IRQ_TYPE_LEVEL_HIGH>;
++			#iommu-cells = <1>;
++		};
++
++		mtp_dockchannel: fifo@294b14000 {
++			compatible = "apple,t6050-dockchannel", "apple,dockchannel";
++			reg = <0x2 0x94b14000 0x0 0x4000>;
++			reg-names = "irq";
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 660 IRQ_TYPE_LEVEL_HIGH>;
++
++			ranges = <0 0x2 0x94b28000 0x20000>;
++			nonposted-mmio;
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			interrupt-controller;
++			#interrupt-cells = <2>;
++
++			mtp_hid: input@0 {
++				compatible = "apple,dockchannel-hid";
++				reg = <0x0000 0x4000>,
++				      <0x4000 0x4000>,
++				      <0x8000 0x4000>,
++				      <0xc000 0x4000>;
++				reg-names = "rmt-config", "rmt-data", "config", "data";
++
++				iommus = <&mtp_dart 0>;
++
++				interrupt-parent = <&mtp_dockchannel>;
++				interrupts = <2 IRQ_TYPE_LEVEL_HIGH>,
++					     <3 IRQ_TYPE_LEVEL_HIGH>;
++				interrupt-names = "tx", "rx";
++
++				apple,fifo-size = <0x800>;
++				apple,helper-cpu = <&mtp>;
++
++				mtp_mt: multi-touch {
++				};
++
++				keyboard: keyboard {
++					hid-country-code = <0>;
++					apple,keyboard-layout-id = <0>;
++				};
++
++				stm {
++				};
++
++				actuator {
++				};
++
++				tp_accel {
++				};
++			};
++		};
++
++		/* ADT /arm-io/wdt: used by Linux to reboot the machine */
++		wdt: watchdog@28836c000 {
++			compatible = "apple,t6050-wdt", "apple,t8103-wdt";
++			reg = <0x2 0x8836c000 0x0 0x4000>;
++			clocks = <&clkref>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 721 IRQ_TYPE_LEVEL_HIGH>;
++		};
++
++		/* ADT /arm-io/uart0; under the m1n1 hypervisor this is the vuart */
++		serial0: serial@505200000 {
++			compatible = "apple,s5l-uart";
++			reg = <0x5 0x05200000 0x0 0x1000>;
++			reg-io-width = <4>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1359 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clkref>, <&clkref>;
++			clock-names = "uart", "clk_uart_baud0";
++			/* Real hardware without the hypervisor; may be unpowered, keep off */
++			status = "disabled";
++		};
++
++		/*
++		 * ADT /arm-io/pmgr reg[1]. Power states from the ADT pmgr "devices"
++		 * table (48-byte entries: parent u16 at 0x4, offset u16 at 0x10,
++		 * reg index at 0x13, id u16 at 0x1a): ANS 0x8e -> FAB6_SOC 0x8d.
++		 * Both always-on for now: Linux never powers the SSD controller down.
++		 */
++		pmgr1: power-management@280900000 {
++			compatible = "apple,t6050-pmgr", "apple,pmgr", "syscon", "simple-mfd";
++			#address-cells = <1>;
++			#size-cells = <1>;
++			reg = <0x2 0x80900000 0x0 0x58000>;
++
++			ps_fab6_soc: power-controller@138 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x138 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "fab6_soc";
++				apple,always-on;
++			};
++
++			ps_ans: power-controller@140 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x140 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "ans";
++				power-domains = <&ps_fab6_soc>;
++				apple,always-on;
++			};
++		};
++
++		/*
++		 * NVMe (ADT /arm-io/ans, iop,ascwrap-v6, ANS2; /arm-io/sart-ans).
++		 * ADT interrupts 0x543-0x546 = mailbox, nvme-interrupt-idx 4 = 0x922.
++		 * The driver is built read-only (patches/nvme_apple_readonly.py).
++		 */
++		ans_mbox: mbox@419608000 {
++			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
++			reg = <0x4 0x19608000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1347 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 1348 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 1349 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 1350 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "send-empty", "send-not-empty",
++					  "recv-empty", "recv-not-empty";
++			#mbox-cells = <0>;
++			power-domains = <&ps_ans>;
++		};
++
++		/*
++		 * ADT sart-version 4: layout from the SPTM table (patches/sart_v4.py).
++		 * reg[1] = ADT sart-ans reg[2] with the power gate at
++		 * sart-power-reg-offset (patches/sart_power.py).
++		 */
++		sart: iommu@41dc50000 {
++			compatible = "apple,t6050-sart";
++			reg = <0x4 0x1dc50000 0x0 0xc000>,
++			      <0x4 0x1dcc0000 0x0 0x4000>;
++			apple,power-reg-offset = <0x13e8>;
++			power-domains = <&ps_ans>;
++		};
++
++		nvme@41dcc0000 {
++			compatible = "apple,t6050-nvme-ans2", "apple,nvme-ans2";
++			/*
++			 * "secure" = ADT ans reg[9] ("nvme-secure-bar"): the SPTM
++			 * writes the queue setup registers there
++			 * (patches/nvme_apple_secure_bar.py).
++			 */
++			reg = <0x4 0x1dcc0000 0x0 0x60000>,
++			      <0x4 0x19600000 0x0 0x4000>,
++			      <0x4 0x5dcc0000 0x0 0x10000>;
++			reg-names = "nvme", "ans", "secure";
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 2338 IRQ_TYPE_LEVEL_HIGH>;
++			mboxes = <&ans_mbox>;
++			apple,sart = <&sart>;
++			power-domains = <&ps_ans>;
++		};
++		/*
++		 * SPMI buses with the USB-C port controllers (ADT nub-spmi-a0/a1,
++		 * hpmN: usbc,sn201202x,spmi). Like M3 (t603x-j514-j516.dtsi), but
++		 * the ADT hpm nodes have no "select" interrupt (interrupt-type
++		 * 0,2,3 = irq, sleep, wake): patches/tipd_spmi_no_select.py.
++		 * ADT "gen" = 4: other register layout (patches/spmi_apple_gen4.py).
++		 */
++		nub_spmi_a0: spmi@28a188000 {
++			compatible = "apple,t6050-spmi", "apple,t8103-spmi";
++			reg = <0x2 0x8a188000 0x0 0x4000>;
++			#address-cells = <2>;
++			#size-cells = <0>;
++			#interrupt-cells = <2>;
++			interrupt-controller;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 761 IRQ_TYPE_LEVEL_HIGH>;
++
++			hpm0: usb-pd@c {
++				compatible = "apple,sn201202x";
++				reg = <0xc SPMI_USID>;
++				interrupts = <11 IRQ_TYPE_EDGE_RISING>,
++					     <17 IRQ_TYPE_EDGE_RISING>,
++					     <19 IRQ_TYPE_EDGE_RISING>;
++				interrupt-names = "irq", "sleep", "wake";
++
++				typec0: connector {
++					compatible = "usb-c-connector";
++					label = "USB-C Left-back";
++					power-role = "dual";
++					data-role = "dual";
++
++					ports {
++						#address-cells = <1>;
++						#size-cells = <0>;
++						port@0 {
++							reg = <0>;
++							typec0_connector_hs: endpoint {
++								remote-endpoint = <&dwc3_0_hs>;
++							};
++						};
++						port@1 {
++							reg = <1>;
++							typec0_connector_ss: endpoint {
++								remote-endpoint = <&atcphy0_typec_lanes>;
++							};
++						};
++					};
++				};
++			};
++
++			hpm1: usb-pd@a {
++				compatible = "apple,sn201202x";
++				reg = <0xa SPMI_USID>;
++				interrupts = <37 IRQ_TYPE_EDGE_RISING>,
++					     <43 IRQ_TYPE_EDGE_RISING>,
++					     <45 IRQ_TYPE_EDGE_RISING>;
++				interrupt-names = "irq", "sleep", "wake";
++
++				typec1: connector {
++					compatible = "usb-c-connector";
++					label = "USB-C Left-front";
++					power-role = "dual";
++					data-role = "dual";
++
++					ports {
++						#address-cells = <1>;
++						#size-cells = <0>;
++						port@0 {
++							reg = <0>;
++							typec1_connector_hs: endpoint {
++								remote-endpoint = <&dwc3_1_hs>;
++							};
++						};
++						port@1 {
++							reg = <1>;
++							typec1_connector_ss: endpoint {
++								remote-endpoint = <&atcphy1_typec_lanes>;
++							};
++						};
++					};
++				};
++			};
++
++			/* hpm5: no port (ADT port-type 0x11, MagSafe) */
++			hpm5: usb-pd@8 {
++				compatible = "apple,sn201202x";
++				reg = <0x8 SPMI_USID>;
++				interrupts = <63 IRQ_TYPE_EDGE_RISING>,
++					     <69 IRQ_TYPE_EDGE_RISING>,
++					     <71 IRQ_TYPE_EDGE_RISING>;
++				interrupt-names = "irq", "sleep", "wake";
++			};
++		};
++
++		nub_spmi_a1: spmi@28a1a8000 {
++			compatible = "apple,t6050-spmi", "apple,t8103-spmi";
++			reg = <0x2 0x8a1a8000 0x0 0x4000>;
++			#address-cells = <2>;
++			#size-cells = <0>;
++			#interrupt-cells = <2>;
++			interrupt-controller;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 763 IRQ_TYPE_LEVEL_HIGH>;
++
++			hpm2: usb-pd@c {
++				compatible = "apple,sn201202x";
++				reg = <0xc SPMI_USID>;
++				interrupts = <11 IRQ_TYPE_EDGE_RISING>,
++					     <17 IRQ_TYPE_EDGE_RISING>,
++					     <19 IRQ_TYPE_EDGE_RISING>;
++				interrupt-names = "irq", "sleep", "wake";
++
++				typec2: connector {
++					compatible = "usb-c-connector";
++					label = "USB-C Right";
++					power-role = "dual";
++					data-role = "dual";
++
++					ports {
++						#address-cells = <1>;
++						#size-cells = <0>;
++						port@0 {
++							reg = <0>;
++							typec2_connector_hs: endpoint {
++								remote-endpoint = <&dwc3_2_hs>;
++							};
++						};
++						port@1 {
++							reg = <1>;
++							typec2_connector_ss: endpoint {
++								remote-endpoint = <&atcphy2_typec_lanes>;
++							};
++						};
++					};
++				};
++			};
++		};
++		/*
++		 * PMP (ADT /arm-io/pmp0, iop,ascwrap-v6): iBoot loads the firmware into
++		 * SRAM 0x284500000 and sets IORVBAR, but in raw boot mode leaves the
++		 * CPU halted; the Asahi PMP driver starts it and answers its requests.
++		 * asc 0x284e00000 (CPU control +0x44), mailbox +0x8000 (ADT interrupts
++		 * 0x18c-0x18f). DART: ADT dart-pmp0 (vm-base 0x10000000000, vm-size
++		 * 0x1000000000), PMP stream 0; set up and locked by iBoot.
++		 */
++		pmp_dart: iommu@2841a0000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x2 0x841a0000 0x0 0xc000>;
++			/*
++			 * No apple,dma-range: the DART is locked by iBoot, Linux can use
++			 * only ias=36 (TTBR0); ADT vm-base 0x10000000000 is out of reach
++			 * and made every RTKit buffer request fail (-ENOMEM).
++			 */
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 371 IRQ_TYPE_LEVEL_HIGH>;
++			#iommu-cells = <1>;
++		};
++
++		pmp_mbox: mbox@284e08000 {
++			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
++			reg = <0x2 0x84e08000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 396 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 397 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 398 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 399 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "send-empty", "send-not-empty",
++					  "recv-empty", "recv-not-empty";
++			#mbox-cells = <0>;
++		};
++
++		pmp: pmp@284500000 {
++			compatible = "apple,t6050-pmp-v2", "apple,t6000-pmp-v2";
++			reg = <0x2 0x84500000 0x0 0x100000>,
++			      <0x2 0x84e00000 0x0 0x4000>;
++			reg-names = "pmp", "asc";
++			mboxes = <&pmp_mbox>;
++			mbox-names = "mbox";
++			iommus = <&pmp_dart 0>;
++			/* ADT /chosen dram-vendor-id, board-id */
++			apple,dram-vendor-id = <1>;
++			apple,board-id = <0xa>;
++		};
++
++		/*
++		 * SMC (ADT /arm-io/smc, iop,ascwrap-v6, RTKit already running from iBoot):
++		 * asc 0x28c600000, mailbox +0x8000 (ADT interrupts 0x383-0x386),
++		 * SRAM = ADT iop-smc-nub region-base 0x28de00000, size 0x140000
++		 * (M3 Max: 0x2a4400000 / 0x2a5e00000). Battery (macsmc-power) and the
++		 * power button (macsmc-input) need no node. PMU cells: nub_spmi0 below.
++		 */
++		smc_mbox: mbox@28c608000 {
++			compatible = "apple,t6050-asc-mailbox", "apple,asc-mailbox-v4";
++			reg = <0x2 0x8c608000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 899 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 900 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 901 IRQ_TYPE_LEVEL_HIGH>,
++				     <AIC_IRQ 902 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "send-empty", "send-not-empty",
++					  "recv-empty", "recv-not-empty";
++			#mbox-cells = <0>;
++		};
++
++		smc: smc@28c600000 {
++			compatible = "apple,t6050-smc", "apple,t8103-smc";
++			reg = <0x2 0x8c600000 0x0 0x4000>,
++			      <0x2 0x8de00000 0x0 0x140000>;
++			reg-names = "smc", "sram";
++			mboxes = <&smc_mbox>;
++
++			smc_reboot: reboot {
++				compatible = "apple,smc-reboot";
++				nvmem-cells = <&shutdown_flag>, <&boot_stage>,
++					      <&boot_error_count>, <&panic_count>;
++				nvmem-cell-names = "shutdown_flag", "boot_stage",
++						   "boot_error_count", "panic_count";
++			};
++		};
++		/*
++		 * PMU scratchpad over SPMI (ADT nub-spmi0, gen 4; spmi-abbeyL1 =
++		 * "pmu,abbey" at SPMI 0xe). ADT info-leg_scrpad = 0xf800 and
++		 * info-clock_offset = 0x2100, as on M3 Max (t6031-die0.dtsi), so the
++		 * same cells. Without shutdown_flag/boot_stage the PMU restarts the
++		 * machine right after an SMC power-off.
++		 */
++		nub_spmi0: spmi@28a014000 {
++			compatible = "apple,t6050-spmi", "apple,t8103-spmi";
++			reg = <0x2 0x8a014000 0x0 0x4000>;
++			#address-cells = <2>;
++			#size-cells = <0>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 726 IRQ_TYPE_LEVEL_HIGH>;
++
++			pmu1: pmic@e {
++				compatible = "apple,abbey-pmic", "apple,spmi-nvmem";
++				reg = <0xe SPMI_USID>;
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					rtc_offset: rtc-offset@2100 {
++						reg = <0x2100 0x6>;
++					};
++
++					boot_stage: boot-stage@f801 {
++						reg = <0xf801 0x1>;
++					};
++
++					boot_error_count: boot-error-count@f802,0 {
++						reg = <0xf802 0x1>;
++						bits = <0 4>;
++					};
++
++					panic_count: panic-count@f802,4 {
++						reg = <0xf802 0x1>;
++						bits = <4 4>;
++					};
++
++					shutdown_flag: shutdown-flag@f80f,3 {
++						reg = <0xf80f 0x1>;
++						bits = <3 1>;
++					};
++				};
++			};
++		};
++		/*
++		 * USB (stage 2): dwc3 + DART + Type-C PHY per port, as on M3 Max
++		 * (t6031-dieX.dtsi), at ATCn base 0x2a0000000 / 0x2a8000000 / 0x380000000
++		 * (M3: 0x700000000 ...). The PHY runs USB2-only on t6050
++		 * (patches/atcphy_t6050_usb2.py). Power states: ADT pmgr "devices"
++		 * (ATCn_USB <- ATCn_COMMON (reg 0) + ATCn_USB_AON (reg 2)). USB and USB_AON
++		 * (group 2, at pmgr reg[0] + 0x20000, not reg[2]) start off with the reset bit set (patches/pmgr_clear_reset.py) and did not
++		 * reach the active state within 100 us (patches/pmgr_t6050_slow.py).
++		 */
++		pmgr0: power-management@280600000 {
++			compatible = "apple,t6050-pmgr", "apple,pmgr", "syscon", "simple-mfd";
++			#address-cells = <1>;
++			#size-cells = <1>;
++			reg = <0x2 0x80600000 0x0 0x1fc000>;
++
++			ps_fab3_soc: power-controller@1e0 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x1e0 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "fab3_soc";
++				apple,always-on;
++			};
++
++			ps_fab5_soc: power-controller@1f0 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x1f0 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "fab5_soc";
++				apple,always-on;
++			};
++
++			ps_atc0_common: power-controller@208 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x208 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc0_common";
++				power-domains = <&ps_fab3_soc>;
++			};
++
++			ps_atc1_common: power-controller@210 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x210 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc1_common";
++				power-domains = <&ps_fab3_soc>;
++			};
++
++			ps_atc2_common: power-controller@238 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x238 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc2_common";
++				power-domains = <&ps_fab5_soc>;
++			};
++		};
++
++		/*
++		 * PMGR PS group 2 = ADT pmgr reg[9] (ADT ps-groups: 0 -> reg[0], 1 -> reg[1],
++		 * 2 -> reg[9]); device byte 0x13 is the group, (u32@0x10 >> 3) the index,
++		 * register = group base + index * 8. Only the first page is mapped (the
++		 * watchdog lives at +0x6c000 in the same block).
++		 */
++		pmgr_aon: power-management@288300000 {
++			compatible = "apple,t6050-pmgr", "apple,pmgr", "syscon", "simple-mfd";
++			#address-cells = <1>;
++			#size-cells = <1>;
++			reg = <0x2 0x88300000 0x0 0x1000>;
++
++			ps_atc0_usb_aon: power-controller@148 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x148 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc0_usb_aon";
++				apple,clear-reset;
++			};
++
++			ps_atc0_phymxwrap: power-controller@158 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x158 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc0_phymxwrap";
++				apple,clear-reset;
++				power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>;
++			};
++
++			ps_atc0_usb: power-controller@150 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x150 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc0_usb";
++				apple,clear-reset;
++				/* PHY core (EVT_USB2_CTL etc.) is in PHYMXWRAP */
++				power-domains = <&ps_atc0_common>, <&ps_atc0_usb_aon>,
++						<&ps_atc0_phymxwrap>;
++			};
++
++			ps_atc1_usb_aon: power-controller@160 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x160 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc1_usb_aon";
++				apple,clear-reset;
++			};
++
++			ps_atc1_phymxwrap: power-controller@170 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x170 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc1_phymxwrap";
++				apple,clear-reset;
++				power-domains = <&ps_atc1_common>, <&ps_atc1_usb_aon>;
++			};
++
++			ps_atc1_usb: power-controller@168 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x168 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc1_usb";
++				apple,clear-reset;
++				/* PHY core (EVT_USB2_CTL etc.) is in PHYMXWRAP */
++				power-domains = <&ps_atc1_common>, <&ps_atc1_usb_aon>,
++						<&ps_atc1_phymxwrap>;
++			};
++
++			ps_atc2_usb_aon: power-controller@178 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x178 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc2_usb_aon";
++				apple,clear-reset;
++			};
++
++			ps_atc2_phymxwrap: power-controller@188 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x188 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc2_phymxwrap";
++				apple,clear-reset;
++				power-domains = <&ps_atc2_common>, <&ps_atc2_usb_aon>;
++			};
++
++			ps_atc2_usb: power-controller@180 {
++				compatible = "apple,t6050-pmgr-pwrstate", "apple,pmgr-pwrstate";
++				reg = <0x180 4>;
++				#power-domain-cells = <0>;
++				#reset-cells = <0>;
++				label = "atc2_usb";
++				apple,clear-reset;
++				/* PHY core (EVT_USB2_CTL etc.) is in PHYMXWRAP */
++				power-domains = <&ps_atc2_common>, <&ps_atc2_usb_aon>,
++						<&ps_atc2_phymxwrap>;
++			};
++		};
++
++		dwc3_0: usb@2a2280000 {
++			compatible = "apple,t6050-dwc3", "apple,t8103-dwc3";
++			reg = <0x2 0xa2280000 0x0 0xcd00>, <0x2 0xa228cd00 0x0 0x3200>;
++			reg-names = "dwc3-core", "dwc3-apple";
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1419 IRQ_TYPE_LEVEL_HIGH>;
++			dr_mode = "otg";
++			usb-role-switch;
++			role-switch-default-mode = "host";
++			maximum-speed = "high-speed";
++			iommus = <&dwc3_0_dart_0 0>, <&dwc3_0_dart_1 1>;
++			power-domains = <&ps_atc0_usb>;
++			resets = <&atcphy0>;
++			phys = <&atcphy0 PHY_TYPE_USB2>, <&atcphy0 PHY_TYPE_USB3>;
++			phy-names = "usb2-phy", "usb3-phy";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++				port@0 {
++					reg = <0>;
++					dwc3_0_hs: endpoint {
++						remote-endpoint = <&typec0_connector_hs>;
++					};
++				};
++				port@1 {
++					reg = <1>;
++					dwc3_0_ss: endpoint {
++						remote-endpoint = <&atcphy0_usb3>;
++					};
++				};
++			};
++		};
++
++		dwc3_0_dart_0: iommu@2a2f00000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x2 0xa2f00000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1423 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&ps_atc0_usb>;
++			#iommu-cells = <1>;
++		};
++
++		dwc3_0_dart_1: iommu@2a2f80000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x2 0xa2f80000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1423 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&ps_atc0_usb>;
++			#iommu-cells = <1>;
++		};
++
++		atcphy0: phy@2a3000000 {
++			compatible = "apple,t6050-atcphy";
++			reg = <0x2 0xa3000000 0x0 0x4c000>,
++			      <0x2 0xa2a90000 0x0 0x4000>,
++			      <0x2 0xa2a84000 0x0 0x4000>;
++			reg-names = "core", "usb2phy", "pipehandler";
++			#phy-cells = <1>;
++			#reset-cells = <0>;
++			orientation-switch;
++			mode-switch;
++			power-domains = <&ps_atc0_usb>;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++				port@0 {
++					reg = <0>;
++					atcphy0_typec_lanes: endpoint {
++						remote-endpoint = <&typec0_connector_ss>;
++					};
++				};
++				port@1 {
++					reg = <1>;
++					atcphy0_usb3: endpoint {
++						remote-endpoint = <&dwc3_0_ss>;
++					};
++				};
++			};
++		};
++
++		dwc3_1: usb@2aa280000 {
++			compatible = "apple,t6050-dwc3", "apple,t8103-dwc3";
++			reg = <0x2 0xaa280000 0x0 0xcd00>, <0x2 0xaa28cd00 0x0 0x3200>;
++			reg-names = "dwc3-core", "dwc3-apple";
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1451 IRQ_TYPE_LEVEL_HIGH>;
++			dr_mode = "otg";
++			usb-role-switch;
++			role-switch-default-mode = "host";
++			maximum-speed = "high-speed";
++			iommus = <&dwc3_1_dart_0 0>, <&dwc3_1_dart_1 1>;
++			power-domains = <&ps_atc1_usb>;
++			resets = <&atcphy1>;
++			phys = <&atcphy1 PHY_TYPE_USB2>, <&atcphy1 PHY_TYPE_USB3>;
++			phy-names = "usb2-phy", "usb3-phy";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++				port@0 {
++					reg = <0>;
++					dwc3_1_hs: endpoint {
++						remote-endpoint = <&typec1_connector_hs>;
++					};
++				};
++				port@1 {
++					reg = <1>;
++					dwc3_1_ss: endpoint {
++						remote-endpoint = <&atcphy1_usb3>;
++					};
++				};
++			};
++		};
++
++		dwc3_1_dart_0: iommu@2aaf00000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x2 0xaaf00000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1455 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&ps_atc1_usb>;
++			#iommu-cells = <1>;
++		};
++
++		dwc3_1_dart_1: iommu@2aaf80000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x2 0xaaf80000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1455 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&ps_atc1_usb>;
++			#iommu-cells = <1>;
++		};
++
++		atcphy1: phy@2ab000000 {
++			compatible = "apple,t6050-atcphy";
++			reg = <0x2 0xab000000 0x0 0x4c000>,
++			      <0x2 0xaaa90000 0x0 0x4000>,
++			      <0x2 0xaaa84000 0x0 0x4000>;
++			reg-names = "core", "usb2phy", "pipehandler";
++			#phy-cells = <1>;
++			#reset-cells = <0>;
++			orientation-switch;
++			mode-switch;
++			power-domains = <&ps_atc1_usb>;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++				port@0 {
++					reg = <0>;
++					atcphy1_typec_lanes: endpoint {
++						remote-endpoint = <&typec1_connector_ss>;
++					};
++				};
++				port@1 {
++					reg = <1>;
++					atcphy1_usb3: endpoint {
++						remote-endpoint = <&dwc3_1_ss>;
++					};
++				};
++			};
++		};
++
++		dwc3_2: usb@382280000 {
++			compatible = "apple,t6050-dwc3", "apple,t8103-dwc3";
++			reg = <0x3 0x82280000 0x0 0xcd00>, <0x3 0x8228cd00 0x0 0x3200>;
++			reg-names = "dwc3-core", "dwc3-apple";
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1483 IRQ_TYPE_LEVEL_HIGH>;
++			dr_mode = "otg";
++			usb-role-switch;
++			role-switch-default-mode = "host";
++			maximum-speed = "high-speed";
++			iommus = <&dwc3_2_dart_0 0>, <&dwc3_2_dart_1 1>;
++			power-domains = <&ps_atc2_usb>;
++			resets = <&atcphy2>;
++			phys = <&atcphy2 PHY_TYPE_USB2>, <&atcphy2 PHY_TYPE_USB3>;
++			phy-names = "usb2-phy", "usb3-phy";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++				port@0 {
++					reg = <0>;
++					dwc3_2_hs: endpoint {
++						remote-endpoint = <&typec2_connector_hs>;
++					};
++				};
++				port@1 {
++					reg = <1>;
++					dwc3_2_ss: endpoint {
++						remote-endpoint = <&atcphy2_usb3>;
++					};
++				};
++			};
++		};
++
++		dwc3_2_dart_0: iommu@382f00000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x3 0x82f00000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1487 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&ps_atc2_usb>;
++			#iommu-cells = <1>;
++		};
++
++		dwc3_2_dart_1: iommu@382f80000 {
++			compatible = "apple,t6050-dart", "apple,t8110-dart";
++			reg = <0x3 0x82f80000 0x0 0x4000>;
++			interrupt-parent = <&aic>;
++			interrupts = <AIC_IRQ 1487 IRQ_TYPE_LEVEL_HIGH>;
++			power-domains = <&ps_atc2_usb>;
++			#iommu-cells = <1>;
++		};
++
++		atcphy2: phy@383000000 {
++			compatible = "apple,t6050-atcphy";
++			reg = <0x3 0x83000000 0x0 0x4c000>,
++			      <0x3 0x82a90000 0x0 0x4000>,
++			      <0x3 0x82a84000 0x0 0x4000>;
++			reg-names = "core", "usb2phy", "pipehandler";
++			#phy-cells = <1>;
++			#reset-cells = <0>;
++			orientation-switch;
++			mode-switch;
++			power-domains = <&ps_atc2_usb>;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++				port@0 {
++					reg = <0>;
++					atcphy2_typec_lanes: endpoint {
++						remote-endpoint = <&typec2_connector_ss>;
++					};
++				};
++				port@1 {
++					reg = <1>;
++					atcphy2_usb3: endpoint {
++						remote-endpoint = <&dwc3_2_ss>;
++					};
++				};
++			};
++		};
++	};
++};
++
++/* PMP tunables from the ADT: generated locally by gen_pmp_tunables.py (not published) */
++#include "t6050-j714c-pmp-tunables.dtsi"
+diff --git a/arch/arm64/lib/delay.c b/arch/arm64/lib/delay.c
+index e278e060e..0c17e0457 100644
+--- a/arch/arm64/lib/delay.c
++++ b/arch/arm64/lib/delay.c
+@@ -38,11 +38,21 @@ static cycles_t notrace __delay_cycles(void)
+ 	return __arch_counter_get_cntvct_stable();
+ }
+ 
++/* arm64.nowfxt: Apple M4+ cores lose register state in WFIT */
++static bool delay_nowfxt __ro_after_init;
++
++static int __init parse_nowfxt(char *arg)
++{
++	delay_nowfxt = true;
++	return 0;
++}
++early_param("arm64.nowfxt", parse_nowfxt);
++
+ void __delay(unsigned long cycles)
+ {
+ 	cycles_t start = __delay_cycles();
+ 
+-	if (alternative_has_cap_unlikely(ARM64_HAS_WFXT)) {
++	if (!delay_nowfxt && alternative_has_cap_unlikely(ARM64_HAS_WFXT)) {
+ 		u64 end = start + cycles;
+ 
+ 		/*
+diff --git a/drivers/firmware/efi/earlycon.c b/drivers/firmware/efi/earlycon.c
+index 3d060d599..6143ff9ba 100644
+--- a/drivers/firmware/efi/earlycon.c
++++ b/drivers/firmware/efi/earlycon.c
+@@ -216,6 +216,35 @@ efi_earlycon_write(struct console *con, const char *str, unsigned int num)
+ 	}
+ }
+ 
++/*
++ * Bring-up hack for Apple Silicon boots without EFI: describe the
++ * bootloader framebuffer on the command line so that earlycon=efifb can
++ * draw on it. Must come before earlycon= on the command line.
++ *
++ *   applefb=<base>,<width>,<height>,<stride>   (32 bpp)
++ */
++static int __init applefb_setup(char *arg)
++{
++	struct screen_info *si = &sysfb_primary_display.screen;
++	unsigned long long base;
++	unsigned int w, h, stride;
++
++	if (!arg || sscanf(arg, "%llx,%u,%u,%u", &base, &w, &h, &stride) != 4)
++		return -EINVAL;
++
++	si->orig_video_isVGA = VIDEO_TYPE_EFI;
++	si->lfb_base = lower_32_bits(base);
++	si->ext_lfb_base = upper_32_bits(base);
++	si->capabilities |= VIDEO_CAPABILITY_64BIT_BASE;
++	si->lfb_width = w;
++	si->lfb_height = h;
++	si->lfb_linelength = stride;
++	si->lfb_depth = 32;
++	si->lfb_size = stride * h;
++	return 0;
++}
++early_param("applefb", applefb_setup);
++
+ static bool __initdata fb_probed;
+ 
+ void __init efi_earlycon_reprobe(void)
+diff --git a/drivers/iommu/apple-dart.c b/drivers/iommu/apple-dart.c
+index 8b4452b07..d9646f08d 100644
+--- a/drivers/iommu/apple-dart.c
++++ b/drivers/iommu/apple-dart.c
+@@ -549,6 +549,31 @@ apple_dart_t8110_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
+ 		stream_map, DART_T8110_TLB_CMD_OP_FLUSH_SID);
+ }
+ 
++static void __iomem *apple_dart_dbg_dapf;
++static resource_size_t apple_dart_dbg_size;
++
++static void apple_dart_dump_boot_state(struct apple_dart *dart)
++{
++	struct resource res;
++	int i;
++
++	if (!of_address_to_resource(dart->dev->of_node, 0, &res))
++		apple_dart_dbg_size = resource_size(&res);
++	apple_dart_dbg_dapf = of_iomap(dart->dev->of_node, 1);
++
++	if (dart->hw->type != DART_T8110)
++		return;
++
++	dev_info(dart->dev, "boot state: ENABLE_STREAMS %08x TCR0 %08x ERROR %08x\n",
++		 readl(dart->regs + DART_T8110_ENABLE_STREAMS),
++		 readl(dart->regs + DART_T8110_TCR),
++		 readl(dart->regs + DART_T8110_ERROR));
++	for (i = 0; i < dart->num_streams; i++)
++		dev_info(dart->dev, "boot state: sid %2d TCR %08x TTBR %08x\n", i,
++			 readl(dart->regs + DART_T8110_TCR + 4 * i),
++			 readl(dart->regs + DART_T8110_TTBR + 4 * i));
++}
++
+ static int apple_dart_hw_reset(struct apple_dart *dart)
+ {
+ 	struct apple_dart_stream_map stream_map;
+@@ -1270,8 +1295,36 @@ static irqreturn_t apple_dart_t8110_irq(int irq, void *dev)
+ 	u64 addr = addr_lo | (((u64)addr_hi) << 32);
+ 	u8 stream_idx = FIELD_GET(DART_T8110_ERROR_STREAM, error);
+ 
+-	if (!(error & DART_T8110_ERROR_FLAG))
++	if (!(error & DART_T8110_ERROR_FLAG)) {
++		static int dumped;
++
++		if (dumped++ < 3) {
++			int pg;
++
++			dev_err(dart->dev,
++				"irq without ERROR_FLAG: error %08x mask %08x addr %016llx streams %08x %08x\n",
++				error, readl(dart->regs + DART_T8110_ERROR_MASK), addr,
++				readl(dart->regs + DART_T8110_ERROR_STREAMS),
++				readl(dart->regs + DART_T8110_ERROR_STREAMS + 4));
++			for (pg = 0x4000; pg + 0x4000 <= apple_dart_dbg_size; pg += 0x4000)
++				dev_err(dart->dev,
++					"  page +%#x: p0 %08x err %08x mask %08x addr %08x:%08x streams %08x\n",
++					pg, readl(dart->regs + pg),
++					readl(dart->regs + pg + DART_T8110_ERROR),
++					readl(dart->regs + pg + DART_T8110_ERROR_MASK),
++					readl(dart->regs + pg + DART_T8110_ERROR_ADDR_HI),
++					readl(dart->regs + pg + DART_T8110_ERROR_ADDR_LO),
++					readl(dart->regs + pg + DART_T8110_ERROR_STREAMS));
++			if (apple_dart_dbg_dapf)
++				dev_err(dart->dev,
++					"  dapf: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
++					readl(apple_dart_dbg_dapf + 0x0), readl(apple_dart_dbg_dapf + 0x4),
++					readl(apple_dart_dbg_dapf + 0x8), readl(apple_dart_dbg_dapf + 0xc),
++					readl(apple_dart_dbg_dapf + 0x100), readl(apple_dart_dbg_dapf + 0x104),
++					readl(apple_dart_dbg_dapf + 0x108), readl(apple_dart_dbg_dapf + 0x10c));
++		}
+ 		return IRQ_NONE;
++	}
+ 
+ 	/* there should only be a single bit set but let's use == to be sure */
+ 	if (error_code == DART_T8110_ERROR_READ_FAULT)
+@@ -1417,6 +1470,7 @@ static int apple_dart_probe(struct platform_device *pdev)
+ 
+ 	dart->locked = apple_dart_is_locked(dart);
+ 	if (!dart->locked) {
++		apple_dart_dump_boot_state(dart);
+ 		ret = apple_dart_hw_reset(dart);
+ 		if (ret)
+ 			goto err_clk_disable;
+diff --git a/drivers/irqchip/irq-apple-aic.c b/drivers/irqchip/irq-apple-aic.c
+index 4a3141d9f..e92fb8b46 100644
+--- a/drivers/irqchip/irq-apple-aic.c
++++ b/drivers/irqchip/irq-apple-aic.c
+@@ -240,6 +240,8 @@ enum fiq_hwirq {
+ 
+ /* True if UNCORE/UNCORE2 and Sn_... IPI registers are present and used (A11+) */
+ static DEFINE_STATIC_KEY_TRUE(use_fast_ipi);
++/* M4+: Apple IMP sysregs are locked against writes by the firmware */
++static bool aic_sysregs_locked;
+ /* True if SYS_IMP_APL_IPI_RR_LOCAL_EL1 exists for local fast IPIs (M1+) */
+ static DEFINE_STATIC_KEY_TRUE(use_local_fast_ipi);
+ 
+@@ -869,7 +871,7 @@ static int aic_init_cpu(unsigned int cpu)
+ 	sysreg_clear_set(cntv_ctl_el0, 0, ARCH_TIMER_CTRL_IT_MASK);
+ 
+ 	/* EL2-only (VHE mode) IRQ sources */
+-	if (is_kernel_in_hyp_mode()) {
++	if (is_kernel_in_hyp_mode() && !aic_sysregs_locked) {
+ 		/* Guest timers */
+ 		sysreg_clear_set_s(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2,
+ 				   VM_TMR_FIQ_ENABLE_V | VM_TMR_FIQ_ENABLE_P, 0);
+@@ -879,11 +881,12 @@ static int aic_init_cpu(unsigned int cpu)
+ 	}
+ 
+ 	/* PMC FIQ */
+-	sysreg_clear_set_s(SYS_IMP_APL_PMCR0_EL1, PMCR0_IMODE | PMCR0_IACT,
+-			   FIELD_PREP(PMCR0_IMODE, PMCR0_IMODE_OFF));
++	if (!aic_sysregs_locked)
++		sysreg_clear_set_s(SYS_IMP_APL_PMCR0_EL1, PMCR0_IMODE | PMCR0_IACT,
++				   FIELD_PREP(PMCR0_IMODE, PMCR0_IMODE_OFF));
+ 
+ 	/* Uncore PMC FIQ */
+-	if (static_branch_likely(&use_fast_ipi)) {
++	if (static_branch_likely(&use_fast_ipi) && !aic_sysregs_locked) {
+ 		sysreg_clear_set_s(SYS_IMP_APL_UPMCR0_EL1, UPMCR0_IMODE,
+ 				   FIELD_PREP(UPMCR0_IMODE, UPMCR0_IMODE_OFF));
+ 	}
+@@ -990,6 +993,10 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
+ 
+ 	irqc->info = *(struct aic_info *)match->data;
+ 
++	aic_sysregs_locked = of_property_read_bool(node, "apple,sysregs-locked");
++	if (aic_sysregs_locked)
++		pr_info("AIC: Apple sysregs locked, skipping per-CPU IMP sysreg setup\n");
++
+ 	aic_irqc = irqc;
+ 
+ 	switch (irqc->info.version) {
+diff --git a/drivers/mfd/macsmc.c b/drivers/mfd/macsmc.c
+index 31540f67d..1086a19e4 100644
+--- a/drivers/mfd/macsmc.c
++++ b/drivers/mfd/macsmc.c
+@@ -112,6 +112,42 @@ static int apple_smc_cmd(struct apple_smc *smc, u64 cmd, u64 arg,
+ 	return apple_smc_cmd_locked(smc, cmd, arg, size, wsize, ret_data);
+ }
+ 
++/* SMC SRAM takes 32-bit accesses only (t6050): copy whole words */
++static void j714c_sram_read(void *dst, const void __iomem *src, size_t len)
++{
++	u8 *d = dst;
++
++	for (size_t i = 0; i < len; i += 8) {
++		u64 w = readq(src + i);
++
++		memcpy(d + i, &w, min_t(size_t, 8, len - i));
++	}
++}
++
++static void j714c_sram_write(void __iomem *dst, const void *src, size_t len)
++{
++	const u8 *b = src;
++
++	for (size_t i = 0; i < len; i += 4) {
++		u32 w = 0;
++
++		memcpy(&w, b + i, min_t(size_t, 4, len - i));
++		writel(w, dst + i);
++	}
++}
++
++/* t6050 bring-up: trace this many SMC accesses (with a pause) */
++static int j714c_smc_trace = 40;
++
++static void j714c_trace(struct apple_smc *smc, const char *what, smc_key key,
++			size_t wsize, size_t rsize)
++{
++	if (j714c_smc_trace <= 0)
++		return;
++	j714c_smc_trace--;
++	dev_dbg(smc->dev, "trace: %s %p4ch w%zu r%zu\n", what, &key, wsize, rsize);
++}
++
+ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
+ 				const void *wbuf, size_t wsize,
+ 				void *rbuf, size_t rsize)
+@@ -128,14 +164,17 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
+ 	if (wsize > SMC_MAX_SIZE)
+ 		return -EINVAL;
+ 
++	j714c_trace(smc, "key", key, wsize, rsize);
+ 	if (rsize && wsize) {
+ 		cmd = SMC_MSG_RW_KEY;
+-		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
++		j714c_trace(smc, "sram write", key, wsize, rsize);
++		j714c_sram_write(smc->shmem.iomem, wbuf, wsize);
+ 		smc_size = rsize;
+ 		smc_wsize = wsize;
+ 	} else if (wsize && !rsize) {
+ 		cmd = SMC_MSG_WRITE_KEY;
+-		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
++		j714c_trace(smc, "sram write", key, wsize, rsize);
++		j714c_sram_write(smc->shmem.iomem, wbuf, wsize);
+ 		/*
+ 		 * Setting size to the length we want to write and wsize to 0
+ 		 * looks silly but that's how the SMC protocol works ¯\_(ツ)_/¯
+@@ -161,10 +200,12 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
+ 		 * bigger has to be copied from SRAM which is mapped as
+ 		 * Device memory.
+ 		 */
+-		if (rsize <= 4)
++		if (rsize <= 4) {
+ 			memcpy(rbuf, &rdata, rsize);
+-		else
+-			memcpy_fromio(rbuf, smc->shmem.iomem, rsize);
++		} else {
++			j714c_trace(smc, "sram read", key, 0, rsize);
++			j714c_sram_read(rbuf, smc->shmem.iomem, rsize);
++		}
+ 	}
+ 
+ 	return ret;
+@@ -213,7 +254,7 @@ int apple_smc_get_key_info(struct apple_smc *smc, smc_key key, struct apple_smc_
+ 
+ 	ret = apple_smc_cmd(smc, SMC_MSG_GET_KEY_INFO, key, 0, 0, NULL);
+ 	if (ret >= 0 && info) {
+-		memcpy_fromio(key_info, smc->shmem.iomem, sizeof(key_info));
++		j714c_sram_read(key_info, smc->shmem.iomem, sizeof(key_info));
+ 		info->size = key_info[0];
+ 		info->type_code = get_unaligned_be32(&key_info[1]);
+ 		info->flags = key_info[5];
+@@ -259,7 +300,7 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf,
+ 	if (!smc->atomic_mode)
+ 		return -EIO;
+ 
+-	memcpy_toio(smc->shmem.iomem, buf, size);
++	j714c_sram_write(smc->shmem.iomem, buf, size);
+ 	smc->msg_id = (smc->msg_id + 1) & 0xf;
+ 	msg = (FIELD_PREP(SMC_MSG, SMC_MSG_WRITE_KEY) |
+ 	       FIELD_PREP(SMC_SIZE, size) |
+@@ -327,6 +368,8 @@ static int apple_smc_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
+ 
+ 	bfr->iomem = smc->sram_base + (bfr->iova - smc->sram->start);
+ 	bfr->is_mapped = true;
++	dev_info(smc->dev, "shmem: iova 0x%llx size 0x%zx (SRAM %pR)\n",
++		 (unsigned long long)bfr->iova, bfr->size, smc->sram);
+ 
+ 	return 0;
+ }
+@@ -381,6 +424,7 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
+ 		return;
+ 	}
+ 
++	dev_dbg(smc->dev, "notification 0x%llx\n", FIELD_GET(SMC_DATA, message));
+ 	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message), NULL);
+ }
+ 
+@@ -470,7 +514,8 @@ static int apple_smc_probe(struct platform_device *pdev)
+ 	smc->key_count = be32_to_cpu(count);
+ 
+ 	/* Enable notifications */
+-	apple_smc_write_flag(smc, SMC_KEY(NTAP), true);
++	ret = apple_smc_write_flag(smc, SMC_KEY(NTAP), true);
++	dev_info(smc->dev, "NTAP write: %d, %u keys\n", ret, smc->key_count);
+ 	ret = devm_add_action_or_reset(dev, apple_smc_disable_notifications, smc);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/nvme/host/apple.c b/drivers/nvme/host/apple.c
+index a3343c49c..e0fb339b3 100644
+--- a/drivers/nvme/host/apple.c
++++ b/drivers/nvme/host/apple.c
+@@ -44,6 +44,10 @@
+ 
+ #define APPLE_ANS_MAX_PEND_CMDS_CTRL 0x1210
+ 
++/* secure BAR only (t6050): I/O queue base addresses */
++#define APPLE_ANS_SEC_IOSQ_BASE 0x1200
++#define APPLE_ANS_SEC_IOCQ_BASE 0x1208
++
+ #define APPLE_ANS_BOOT_STATUS	 0x1300
+ #define APPLE_ANS_BOOT_STATUS_OK 0xde71ce55
+ 
+@@ -175,6 +179,8 @@ struct apple_nvme {
+ 
+ 	void __iomem *mmio_coproc;
+ 	void __iomem *mmio_nvme;
++	/* queue setup registers (t6050 secure BAR), else mmio_nvme */
++	void __iomem *mmio_secure;
+ 	const struct apple_nvme_hw *hw;
+ 
+ 	struct device **pd_dev;
+@@ -793,6 +799,84 @@ static bool apple_nvme_delayed_flush(struct apple_nvme *anv, struct nvme_ns *ns,
+ 	return false;
+ }
+ 
++/*
++ * j714c bring-up: the internal SSD also holds macOS. Only let through
++ * commands that cannot change anything stored on it.
++ */
++#define APPLE_NVME_READ_ONLY 1
++
++/*
++ * The only blocks that may be written (namespace 1, logical blocks).
++ * NLB 0 = no writes at all.
++ */
++/* Linux partition: <LINUX-PARTUUID> */
++#define APPLE_NVME_WRITE_SLBA 480894208ULL
++#define APPLE_NVME_WRITE_NLB 6103552ULL
++
++static bool apple_nvme_write_in_window(const struct nvme_command *cmd)
++{
++	u64 slba = le64_to_cpu(cmd->rw.slba);
++	u64 nlb = (u64)le16_to_cpu(cmd->rw.length) + 1;
++
++	return APPLE_NVME_WRITE_NLB &&
++	       le32_to_cpu(cmd->rw.nsid) == 1 &&
++	       slba >= APPLE_NVME_WRITE_SLBA &&
++	       slba - APPLE_NVME_WRITE_SLBA <= APPLE_NVME_WRITE_NLB &&
++	       nlb <= APPLE_NVME_WRITE_NLB - (slba - APPLE_NVME_WRITE_SLBA);
++}
++
++static bool apple_nvme_cmd_allowed(struct apple_nvme *anv,
++				   struct apple_nvme_queue *q,
++				   const struct nvme_command *cmd)
++{
++	u8 op = cmd->common.opcode;
++
++	if (!APPLE_NVME_READ_ONLY)
++		return true;
++
++	if (!q->is_adminq) {
++		if (op == nvme_cmd_read)
++			return true;
++		if (op == nvme_cmd_flush && APPLE_NVME_WRITE_NLB)
++			return true;
++		if (op == nvme_cmd_write && apple_nvme_write_in_window(cmd))
++			return true;
++		if (op == nvme_cmd_write) {
++			dev_warn_ratelimited(anv->dev,
++				"read-only: blocked write nsid %u lba %llu +%u\n",
++				le32_to_cpu(cmd->rw.nsid),
++				le64_to_cpu(cmd->rw.slba),
++				le16_to_cpu(cmd->rw.length) + 1);
++			return false;
++		}
++	} else {
++		switch (op) {
++		case nvme_admin_delete_sq:
++		case nvme_admin_create_sq:
++		case nvme_admin_get_log_page:
++		case nvme_admin_delete_cq:
++		case nvme_admin_create_cq:
++		case nvme_admin_identify:
++		case nvme_admin_abort_cmd:
++		case nvme_admin_get_features:
++		case nvme_admin_async_event:
++		case nvme_admin_keep_alive:
++			return true;
++		case nvme_admin_set_features:
++			switch (le32_to_cpu(cmd->features.fid) & 0xff) {
++			case NVME_FEAT_NUM_QUEUES:
++			case NVME_FEAT_ASYNC_EVENT:
++				return true;
++			}
++			break;
++		}
++	}
++
++	dev_warn_ratelimited(anv->dev, "read-only: blocked %s opcode 0x%02x\n",
++			     q->is_adminq ? "admin" : "I/O", op);
++	return false;
++}
++
+ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 					const struct blk_mq_queue_data *bd)
+ {
+@@ -821,6 +905,11 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	if (ret)
+ 		return ret;
+ 
++	if (!apple_nvme_cmd_allowed(anv, q, cmnd)) {
++		ret = BLK_STS_IOERR;
++		goto out_free_cmd;
++	}
++
+ 	if (blk_rq_nr_phys_segments(req)) {
+ 		ret = apple_nvme_map_data(anv, req, cmnd);
+ 		if (ret)
+@@ -1056,11 +1145,41 @@ static void apple_nvme_init_queue(struct apple_nvme_queue *q)
+ 	wmb(); /* ensure the first interrupt sees the initialization */
+ }
+ 
++/* t6050 bring-up trace (dyndbg) */
++#define J714C_TRACE(anv, fmt, ...) \
++	dev_dbg((anv)->dev, "trace: " fmt "\n", ##__VA_ARGS__)
++
++/*
++ * t6050: some ANS registers are already set after boot and hang the bus when
++ * written again (LSQ_CTRL). Read first, write only if the value changes.
++ */
++static void j714c_set32(struct apple_nvme *anv, void __iomem *base, u32 off,
++			u32 val, const char *name)
++{
++	u32 old;
++
++	J714C_TRACE(anv, "%s: read %s+0x%x", name,
++		    base == anv->mmio_nvme ? "bar" : "secure", off);
++	old = readl(base + off);
++	J714C_TRACE(anv, "%s: 0x%x -> 0x%x", name, old, val);
++	if (old != val) {
++		writel(val, base + off);
++		J714C_TRACE(anv, "%s: written", name);
++	}
++}
++
++static void j714c_set64(struct apple_nvme *anv, void __iomem *base, u32 off,
++			u64 val, const char *name)
++{
++	j714c_set32(anv, base, off, lower_32_bits(val), name);
++	j714c_set32(anv, base, off + 4, upper_32_bits(val), name);
++}
++
+ static void apple_nvme_reset_work(struct work_struct *work)
+ {
+ 	unsigned int nr_io_queues = 1;
+ 	int ret;
+-	u32 boot_status, aqa;
++	u32 boot_status, aqa, depth;
+ 	struct apple_nvme *anv =
+ 		container_of(work, struct apple_nvme, ctrl.reset_work);
+ 	enum nvme_ctrl_state state = nvme_ctrl_state(&anv->ctrl);
+@@ -1071,6 +1190,10 @@ static void apple_nvme_reset_work(struct work_struct *work)
+ 		goto out;
+ 	}
+ 
++	J714C_TRACE(anv, "reset: cpu_control 0x%x boot_status 0x%x",
++		    readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL),
++		    readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS));
++
+ 	/* there's unfortunately no known way to recover if RTKit crashed :( */
+ 	if (apple_rtkit_is_crashed(anv->rtk)) {
+ 		dev_err(anv->dev,
+@@ -1103,6 +1226,7 @@ static void apple_nvme_reset_work(struct work_struct *work)
+ 		if (ret)
+ 			goto out;
+ 
++		J714C_TRACE(anv, "rtkit reinit");
+ 		ret = apple_rtkit_reinit(anv->rtk);
+ 		if (ret)
+ 			goto out;
+@@ -1111,13 +1235,16 @@ static void apple_nvme_reset_work(struct work_struct *work)
+ 		if (ret)
+ 			goto out;
+ 
++		J714C_TRACE(anv, "cpu run, rtkit boot");
+ 		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
+ 		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+ 
+ 		ret = apple_rtkit_boot(anv->rtk);
+ 	} else {
++		J714C_TRACE(anv, "cpu running, rtkit wake");
+ 		ret = apple_rtkit_wake(anv->rtk);
+ 	}
++	J714C_TRACE(anv, "rtkit boot/wake: %d", ret);
+ 
+ 	if (ret) {
+ 		dev_err(anv->dev, "ANS did not boot");
+@@ -1128,6 +1255,7 @@ static void apple_nvme_reset_work(struct work_struct *work)
+ 				 boot_status,
+ 				 boot_status == APPLE_ANS_BOOT_STATUS_OK,
+ 				 USEC_PER_MSEC, APPLE_ANS_BOOT_TIMEOUT);
++	J714C_TRACE(anv, "boot_status 0x%x (%d)", boot_status, ret);
+ 	if (ret) {
+ 		dev_err(anv->dev, "ANS did not initialize");
+ 		goto out;
+@@ -1145,45 +1273,67 @@ static void apple_nvme_reset_work(struct work_struct *work)
+ 
+ 	dma_set_max_seg_size(anv->dev, 0xffffffff);
+ 
++	if (APPLE_NVME_READ_ONLY)
++		dev_info(anv->dev, "writes allowed only to LBA %llu..%llu (%llu MiB)\n",
++			 APPLE_NVME_WRITE_SLBA,
++			 APPLE_NVME_WRITE_SLBA + APPLE_NVME_WRITE_NLB - 1,
++			 APPLE_NVME_WRITE_NLB * 4096 >> 20);
++	J714C_TRACE(anv, "secure bar: %s",
++		    anv->mmio_secure != anv->mmio_nvme ? "yes" : "no");
+ 	if (anv->hw->has_lsq_nvmmu) {
+ 		/*
+ 		 * Enable NVMMU and linear submission queues which is required
+ 		 * since T6000.
+ 		 */
+-		writel(APPLE_ANS_LINEAR_SQ_EN,
+-			anv->mmio_nvme + APPLE_ANS_LINEAR_SQ_CTRL);
++		j714c_set32(anv, anv->mmio_nvme, APPLE_ANS_LINEAR_SQ_CTRL,
++			    APPLE_ANS_LINEAR_SQ_EN, "lsq_ctrl");
+ 
+-		/* Allow as many pending command as possible for both queues */
+-		writel(anv->hw->max_queue_depth
+-			| (anv->hw->max_queue_depth << 16), anv->mmio_nvme
+-			+ APPLE_ANS_MAX_PEND_CMDS_CTRL);
++		/*
++		 * Allow as many pending command as possible for both queues.
++		 * With the secure BAR this is IOQA, 0's based on t6050.
++		 */
++		depth = anv->hw->max_queue_depth;
++		if (anv->mmio_secure != anv->mmio_nvme)
++			depth--;
++		j714c_set32(anv, anv->mmio_secure, APPLE_ANS_MAX_PEND_CMDS_CTRL,
++			    depth | (depth << 16), "ioqa");
+ 
+ 		/* Setup the NVMMU for the maximum admin and IO queue depth */
+-		writel(anv->hw->max_queue_depth - 1,
+-			anv->mmio_nvme + APPLE_NVMMU_NUM_TCBS);
++		j714c_set32(anv, anv->mmio_nvme, APPLE_NVMMU_NUM_TCBS,
++			    anv->hw->max_queue_depth - 1, "num_tcbs");
+ 	}
+ 
+ 	/* Setup the admin queue */
+ 	aqa = APPLE_NVME_AQ_DEPTH - 1;
+ 	aqa |= aqa << 16;
+-	writel(aqa, anv->mmio_nvme + NVME_REG_AQA);
+-	writeq(anv->adminq.sq_dma_addr, anv->mmio_nvme + NVME_REG_ASQ);
+-	writeq(anv->adminq.cq_dma_addr, anv->mmio_nvme + NVME_REG_ACQ);
++	j714c_set32(anv, anv->mmio_secure, NVME_REG_AQA, aqa, "aqa");
++	j714c_set64(anv, anv->mmio_secure, NVME_REG_ASQ,
++		    anv->adminq.sq_dma_addr, "asq");
++	j714c_set64(anv, anv->mmio_secure, NVME_REG_ACQ,
++		    anv->adminq.cq_dma_addr, "acq");
++
++	if (anv->mmio_secure != anv->mmio_nvme) {
++		j714c_set64(anv, anv->mmio_secure, APPLE_ANS_SEC_IOSQ_BASE,
++			    anv->ioq.sq_dma_addr, "iosq");
++		j714c_set64(anv, anv->mmio_secure, APPLE_ANS_SEC_IOCQ_BASE,
++			    anv->ioq.cq_dma_addr, "iocq");
++	}
+ 
+ 	if (anv->hw->has_lsq_nvmmu) {
+ 		/* Setup NVMMU for both queues */
+-		writeq(anv->adminq.tcb_dma_addr,
+-			anv->mmio_nvme + APPLE_NVMMU_ASQ_TCB_BASE);
+-		writeq(anv->ioq.tcb_dma_addr,
+-			anv->mmio_nvme + APPLE_NVMMU_IOSQ_TCB_BASE);
++		j714c_set64(anv, anv->mmio_nvme, APPLE_NVMMU_ASQ_TCB_BASE,
++			    anv->adminq.tcb_dma_addr, "asq_tcb");
++		j714c_set64(anv, anv->mmio_nvme, APPLE_NVMMU_IOSQ_TCB_BASE,
++			    anv->ioq.tcb_dma_addr, "iosq_tcb");
+ 	}
+ 
+ 	anv->ctrl.sqsize =
+ 		anv->hw->max_queue_depth - 1; /* 0's based queue depth */
+-	anv->ctrl.cap = readq(anv->mmio_nvme + NVME_REG_CAP);
++	anv->ctrl.cap = lo_hi_readq(anv->mmio_nvme + NVME_REG_CAP);
+ 
+-	dev_dbg(anv->dev, "Enabling controller now");
++	J714C_TRACE(anv, "queues set up, cap 0x%llx, enabling", anv->ctrl.cap);
+ 	ret = nvme_enable_ctrl(&anv->ctrl);
++	J714C_TRACE(anv, "enable: %d", ret);
+ 	if (ret)
+ 		goto out;
+ 
+@@ -1543,6 +1693,15 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
+ 		ret = PTR_ERR(anv->mmio_nvme);
+ 		goto put_dev;
+ 	}
++	anv->mmio_secure = anv->mmio_nvme;
++	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "secure")) {
++		anv->mmio_secure =
++			devm_platform_ioremap_resource_byname(pdev, "secure");
++		if (IS_ERR(anv->mmio_secure)) {
++			ret = PTR_ERR(anv->mmio_secure);
++			goto put_dev;
++		}
++	}
+ 
+ 	if (anv->hw->has_lsq_nvmmu) {
+ 		anv->adminq.sq_db = anv->mmio_nvme + APPLE_ANS_LINEAR_ASQ_DB;
+@@ -1563,7 +1722,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
+ 		goto put_dev;
+ 	}
+ 
+-	anv->reset = devm_reset_control_array_get_exclusive(anv->dev);
++	anv->reset = devm_reset_control_array_get_optional_exclusive(anv->dev);
+ 	if (IS_ERR(anv->reset)) {
+ 		ret = dev_err_probe(dev, PTR_ERR(anv->reset),
+ 				    "Failed to get reset control");
+@@ -1629,7 +1788,10 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
+ 
+ 	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops,
+ 			     NVME_QUIRK_SKIP_CID_GEN | NVME_QUIRK_IDENTIFY_CNS |
+-			     NVME_QUIRK_ADMIN_PAGE_ALIGN);
++			     NVME_QUIRK_ADMIN_PAGE_ALIGN |
++			     NVME_QUIRK_DISABLE_WRITE_ZEROES |
++			     (APPLE_NVME_READ_ONLY && !APPLE_NVME_WRITE_NLB ?
++			      NVME_QUIRK_FORCE_RO : 0));
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "Failed to initialize nvme_ctrl");
+ 		goto put_dev;
+diff --git a/drivers/nvme/host/core.c b/drivers/nvme/host/core.c
+index d6a8aac8e..ddf35b76e 100644
+--- a/drivers/nvme/host/core.c
++++ b/drivers/nvme/host/core.c
+@@ -2165,7 +2165,8 @@ static bool nvme_update_disk_info(struct nvme_ns *ns, struct nvme_id_ns *id,
+ 
+ static bool nvme_ns_is_readonly(struct nvme_ns *ns, struct nvme_ns_info *info)
+ {
+-	return info->is_readonly || test_bit(NVME_NS_FORCE_RO, &ns->flags);
++	return info->is_readonly || test_bit(NVME_NS_FORCE_RO, &ns->flags) ||
++	       (ns->ctrl->quirks & NVME_QUIRK_FORCE_RO);
+ }
+ 
+ static inline bool nvme_first_scan(struct gendisk *disk)
+diff --git a/drivers/nvme/host/nvme.h b/drivers/nvme/host/nvme.h
+index 4732c4c5c..b21113ac5 100644
+--- a/drivers/nvme/host/nvme.h
++++ b/drivers/nvme/host/nvme.h
+@@ -183,6 +183,12 @@ enum nvme_quirks {
+ 	 * Admin queue DMA buffers must be page aligned
+ 	 */
+ 	NVME_QUIRK_ADMIN_PAGE_ALIGN		= (1 << 23),
++
++	/*
++	 * Mark all namespaces read-only (Apple ANS bring-up on a disk that
++	 * also holds macOS).
++	 */
++	NVME_QUIRK_FORCE_RO			= (1 << 24),
+ };
+ 
+ static inline char *nvme_quirk_name(enum nvme_quirks q)
+@@ -236,6 +242,8 @@ static inline char *nvme_quirk_name(enum nvme_quirks q)
+ 		return "dmapool_align_512";
+ 	case NVME_QUIRK_ADMIN_PAGE_ALIGN:
+ 		return "admin_page_align";
++	case NVME_QUIRK_FORCE_RO:
++		return "force_ro";
+ 	}
+ 
+ 	return "unknown";
+diff --git a/drivers/phy/apple/atc.c b/drivers/phy/apple/atc.c
+index 9eb0a1d10..cd25235cf 100644
+--- a/drivers/phy/apple/atc.c
++++ b/drivers/phy/apple/atc.c
+@@ -517,6 +517,10 @@ enum atcphy_lane_mode {
+ #define USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
+ #define USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
+ 
++/* t6050 bring-up: log a step and give the console time to show it */
++#define J714C_UTRACE(dev, fmt, ...) \
++	dev_dbg((dev), "utrace: " fmt "\n", ##__VA_ARGS__)
++
+ enum atcphy_generation {
+ 	ATCPHY_GENERATION_T8103,
+ 	ATCPHY_GENERATION_T8122,
+@@ -599,6 +603,8 @@ struct atcphy_hw {
+ 	enum atcphy_generation gen;
+ 	int aciophy_lane_mode;
+ 	int aciophy_crossbar;
++	/* t6050: only the USB2 PHY is used, SS lanes stay off */
++	bool usb2_only;
+ };
+ 
+ /**
+@@ -1773,6 +1779,11 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
+ 	u32 reg;
+ 	int ret;
+ 
++	if (atcphy->hw->usb2_only) {
++		atcphy_usb2_power_off(atcphy);
++		return 0;
++	}
++
+ 	atcphy_disable_dp_aux(atcphy);
+ 
+ 	/* Enable all reset lines */
+@@ -1802,11 +1813,15 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
+ 
+ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
+ {
++	J714C_UTRACE(atcphy->dev, "usb2 phy power on: ctl 0x%x sig 0x%x",
++		     readl(atcphy->regs.usb2phy + USB2PHY_CTL),
++		     readl(atcphy->regs.usb2phy + USB2PHY_SIG));
+ 	set32(atcphy->regs.usb2phy + USB2PHY_SIG,
+ 	      USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN |
+ 		      USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL | USB2PHY_SIG_VBUSVLDEXT_FORCE_EN);
+ 	udelay(10);
+ 
++	J714C_UTRACE(atcphy->dev, "sig forced, clear siddq");
+ 	/* Take the PHY out of its low power state */
+ 	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+ 	udelay(10);
+@@ -1817,12 +1832,14 @@ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
+ 	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+ 	udelay(10);
+ 
+-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
++	J714C_UTRACE(atcphy->dev, "resets released, evt usb2 ctl (core)");
++	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122 && !atcphy->hw->usb2_only) {
+ 		core_set32(atcphy, ATCPHY_EVT_USB2_CTL, ATCPHY_EVT_USB2_CTL_LOAD_CNT |
+ 			ATCPHY_EVT_USB2_CTL_EVT_EN);
+ 		udelay(10);
+ 	}
+ 
++	J714C_UTRACE(atcphy->dev, "apb reset, clock gates");
+ 	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+ 	udelay(10);
+ 	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+@@ -1830,6 +1847,7 @@ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
+ 
+ 	/* Enable the PHY */
+ 	writel(USB2PHY_USBCTL_RUN, atcphy->regs.usb2phy + USB2PHY_USBCTL);
++	J714C_UTRACE(atcphy->dev, "usb2 phy running");
+ }
+ 
+ static int atcphy_power_on(struct apple_atcphy *atcphy)
+@@ -1876,6 +1894,12 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+ 		return ret;
+ 	}
+ 
++	if (atcphy->hw->usb2_only) {
++		atcphy_usb2_power_on(atcphy);
++		atcphy->mode = mode;
++		return 0;
++	}
++
+ 	ret = atcphy_power_on(atcphy);
+ 	if (ret)
+ 		return ret;
+@@ -2317,6 +2341,10 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
+ 		target_mode = APPLE_ATCPHY_MODE_OFF;
+ 	}
+ 
++	J714C_UTRACE(atcphy->dev, "mux set: mode %lu -> current %d", state->mode, atcphy->mode);
++	if (atcphy->hw->usb2_only && target_mode != APPLE_ATCPHY_MODE_OFF)
++		target_mode = APPLE_ATCPHY_MODE_USB2;
++
+ 	if (atcphy->mode == target_mode)
+ 		return 0;
+ 
+@@ -2368,6 +2396,9 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
+ 		{ "apple,tunable-lane0-dp", &atcphy->tunables.lane_dp[0], atcphy->res.core },
+ 		{ "apple,tunable-lane1-dp", &atcphy->tunables.lane_dp[1], atcphy->res.core },
+ 	};
++	if (atcphy->hw->usb2_only)
++		return 0;
++
+ 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
+ 		tunable_count = ARRAY_SIZE(tunables) - 2;
+ 		atcphy->tunables.lane_dp[0] = NULL;
+@@ -2405,6 +2436,10 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
+ 	void __iomem *addr;
+ 
+ 	for (int i = 0; i < ARRAY_SIZE(resources); i++) {
++		if (atcphy->hw->usb2_only && resources[i].addr != &atcphy->regs.core &&
++		    resources[i].addr != &atcphy->regs.usb2phy &&
++		    resources[i].addr != &atcphy->regs.pipehandler)
++			continue;
+ 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, resources[i].name);
+ 		addr = devm_ioremap_resource(&pdev->dev, res);
+ 		if (IS_ERR(addr))
+@@ -2493,7 +2528,15 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
+ 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+ };
+ 
++static const struct atcphy_hw atcphy_hw_t6050 = {
++	.gen = ATCPHY_GENERATION_T8122,
++	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
++	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
++	.usb2_only = true,
++};
++
+ static const struct of_device_id atcphy_match[] = {
++	{ .compatible = "apple,t6050-atcphy", .data = &atcphy_hw_t6050 },
+ 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
+ 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
+ 	{},
+diff --git a/drivers/pmdomain/apple/pmgr-pwrstate.c b/drivers/pmdomain/apple/pmgr-pwrstate.c
+index a92db8cf8..508b6a6a6 100644
+--- a/drivers/pmdomain/apple/pmgr-pwrstate.c
++++ b/drivers/pmdomain/apple/pmgr-pwrstate.c
+@@ -48,6 +48,10 @@ struct apple_pmgr_ps {
+ 	bool force_disable;
+ 	bool force_reset;
+ 	bool externally_clocked;
++	/* t6050: drop APPLE_PMGR_RESET when powering on */
++	bool clear_reset;
++	/* t6050: wait longer for the power state, report the read-back value */
++	bool slow_timeout;
+ };
+ 
+ #define genpd_to_apple_pmgr_ps(_genpd) container_of(_genpd, struct apple_pmgr_ps, genpd)
+@@ -91,6 +95,8 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
+ 
+ 	reg &= ~(APPLE_PMGR_DEV_DISABLE | APPLE_PMGR_PS_RESET |
+ 		 APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_PS_TARGET);
++	if (ps->clear_reset && pstate == APPLE_PMGR_PS_ACTIVE)
++		reg &= ~APPLE_PMGR_RESET;
+ 	reg |= FIELD_PREP(APPLE_PMGR_PS_TARGET, pstate);
+ 
+ 	dev_dbg(ps->dev, "PS %s: pwrstate = 0x%x: 0x%x\n", genpd->name, pstate, reg);
+@@ -110,12 +116,15 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
+ 		ret = regmap_read_poll_timeout_atomic(
+ 			ps->regmap, ps->offset, cur,
+ 			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) == pstate, 1,
+-			APPLE_PMGR_PS_SET_TIMEOUT);
++			ps->slow_timeout ? 100000 : APPLE_PMGR_PS_SET_TIMEOUT);
+ 	}
+ 
+ 	if (ret < 0)
+ 		dev_err(ps->dev, "PS %s: Failed to reach power state 0x%x (now: 0x%x)\n",
+-			genpd->name, pstate, reg);
++			genpd->name, pstate, ps->slow_timeout ? cur : reg);
++	else if (ps->slow_timeout)
++		dev_info(ps->dev, "PS %s: power state 0x%x reached (0x%x)\n",
++			 genpd->name, pstate, cur);
+ 
+ 	if (auto_enable) {
+ 		/* Not all devices implement this; this is a no-op where not implemented. */
+@@ -277,6 +286,17 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
+ 	if (of_property_read_bool(node, "apple,force-reset"))
+ 		ps->force_reset = true;
+ 
++	if (of_property_read_bool(node, "apple,clear-reset"))
++		ps->clear_reset = true;
++
++	if (of_device_is_compatible(node, "apple,t6050-pmgr-pwrstate")) {
++		u32 initial = 0;
++
++		ps->slow_timeout = true;
++		regmap_read(regmap, ps->offset, &initial);
++		dev_info(dev, "PS %s: initial 0x%08x\n", name, initial);
++	}
++
+ 	if (of_property_read_bool(node, "apple,externally-clocked"))
+ 		ps->externally_clocked = true;
+ 
+diff --git a/drivers/power/supply/macsmc-power.c b/drivers/power/supply/macsmc-power.c
+index e1135e089..bf3d05533 100644
+--- a/drivers/power/supply/macsmc-power.c
++++ b/drivers/power/supply/macsmc-power.c
+@@ -807,6 +807,18 @@ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, vo
+ 	return NOTIFY_DONE;
+ }
+ 
++/* Read a string key with its real size (255-byte reads hang on t6050) */
++static void macsmc_read_string(struct apple_smc *smc, smc_key key, char *buf, size_t len)
++{
++	struct apple_smc_key_info info;
++	size_t size;
++
++	if (apple_smc_get_key_info(smc, key, &info) < 0 || !info.size)
++		return;
++	size = min_t(size_t, info.size, len - 1);
++	apple_smc_read(smc, key, buf, size);
++}
++
+ static int macsmc_power_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -823,9 +835,15 @@ static int macsmc_power_probe(struct platform_device *pdev)
+ 	enum power_supply_property *props;
+ 	size_t nprops;
+ 
++	bool t6050_ro;
++
+ 	if (!smc)
+ 		return -ENODEV;
+ 
++	/* t6050: leave the charging control keys alone (meaning unknown) */
++	t6050_ro = of_device_is_compatible(dev->parent->of_node, "apple,t6050-smc");
++	dev_info(dev, "probe start%s\n", t6050_ro ? " (read-only)" : "");
++
+ 	power = devm_kzalloc(dev, sizeof(*power), GFP_KERNEL);
+ 	if (!power)
+ 		return -ENOMEM;
+@@ -926,19 +944,22 @@ static int macsmc_power_probe(struct platform_device *pdev)
+ 		}
+ 
+ 		/* Reset "Optimised Battery Charging" flags to default state */
+-		if (power->has_chte)
+-			apple_smc_write_u32(smc, SMC_KEY(CHTE), 0);
+-		else if (power->has_ch0c)
+-			apple_smc_write_u8(smc, SMC_KEY(CH0C), 0);
++		if (!t6050_ro) {
++			if (power->has_chte)
++				apple_smc_write_u32(smc, SMC_KEY(CHTE), 0);
++			else if (power->has_ch0c)
++				apple_smc_write_u8(smc, SMC_KEY(CH0C), 0);
+ 
+-		if (power->has_ch0i)
+-			apple_smc_write_u8(smc, SMC_KEY(CH0I), 0);
++			if (power->has_ch0i)
++				apple_smc_write_u8(smc, SMC_KEY(CH0I), 0);
+ 
+-		apple_smc_write_u8(smc, SMC_KEY(CH0K), 0);
+-		apple_smc_write_u8(smc, SMC_KEY(CH0B), 0);
++			apple_smc_write_u8(smc, SMC_KEY(CH0K), 0);
++			apple_smc_write_u8(smc, SMC_KEY(CH0B), 0);
++		}
+ 
+ 		/* Configure charge behaviour if supported */
+-		if (power->has_ch0i || power->has_ch0c || power->has_chte) {
++		if (!t6050_ro &&
++		    (power->has_ch0i || power->has_ch0c || power->has_chte)) {
+ 			props[nprops++] = POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+ 
+ 			power->batt_desc.charge_behaviours =
+@@ -971,12 +992,12 @@ static int macsmc_power_probe(struct platform_device *pdev)
+ 		power->batt_desc.num_properties = nprops;
+ 
+ 		/* Fetch identity strings */
+-		apple_smc_read(smc, SMC_KEY(BMDN), power->model_name,
+-			       sizeof(power->model_name) - 1);
+-		apple_smc_read(smc, SMC_KEY(BMSN), power->serial_number,
+-			       sizeof(power->serial_number) - 1);
+-		apple_smc_read(smc, SMC_KEY(BMDT), power->mfg_date,
+-			       sizeof(power->mfg_date) - 1);
++		macsmc_read_string(smc, SMC_KEY(BMDN), power->model_name,
++				   sizeof(power->model_name));
++		macsmc_read_string(smc, SMC_KEY(BMSN), power->serial_number,
++				   sizeof(power->serial_number));
++		macsmc_read_string(smc, SMC_KEY(BMDT), power->mfg_date,
++				   sizeof(power->mfg_date));
+ 
+ 		apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &power->num_cells);
+ 		power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * power->num_cells;
+@@ -1047,6 +1068,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
+ 	if (log_power)
+ 		schedule_delayed_work(&power->dbg_log_work, 0);
+ 
++	dev_info(dev, "probe done: battery %s, AC %s\n",
++		 power->batt ? "yes" : "no", power->ac ? "yes" : "no");
+ 	return 0;
+ }
+ 
+diff --git a/drivers/soc/apple/Makefile b/drivers/soc/apple/Makefile
+index 1baa6de94..330b45d89 100644
+--- a/drivers/soc/apple/Makefile
++++ b/drivers/soc/apple/Makefile
+@@ -25,3 +25,7 @@ obj-$(CONFIG_APPLE_AOP) += aop.o
+ obj-$(CONFIG_APPLE_SEP) += sep.o
+ 
+ obj-$(CONFIG_APPLE_PMP) += pmp.o
++
++# j714c bring-up register tool
++obj-$(CONFIG_DEBUG_FS) += j714c-mmio.o
++obj-$(CONFIG_DEBUG_FS) += j714c-smp.o
+diff --git a/drivers/soc/apple/j714c-mmio.c b/drivers/soc/apple/j714c-mmio.c
+new file mode 100644
+index 000000000..87a99bdba
+--- /dev/null
++++ b/drivers/soc/apple/j714c-mmio.c
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * j714c bring-up: peek/poke a few known register blocks from user space
++ * (/sys/kernel/debug/j714c/mmio). Only allow-listed ranges.
++ */
++#include <linux/debugfs.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++static const struct {
++	phys_addr_t start, end;
++} j714c_mmio_allow[] = {
++	{ 0x280600000, 0x2807fc000 },	/* PMGR reg[0]: PS group 0, clusters, CPU start */
++	{ 0x280900000, 0x280958000 },	/* PMGR reg[1] */
++	{ 0x288300000, 0x288384000 },	/* PMGR reg[9]: AON PS group 2 */
++	{ 0x210000000, 0x213000000 },	/* CPU clusters: cpu/acc/cpm-impl-reg (ADT /cpus) */
++	{ 0x284e00000, 0x284e10000 },	/* PMP0 ASC: CPU control, mailbox (ADT arm-io/pmp0 reg[0]) */
++	{ 0x284850000, 0x284854000 },	/* PMP0 reg[1]: IORVBAR at +0 */
++	{ 0x28c600000, 0x28c610000 },	/* SMC ASC (running), for comparison */
++};
++
++static DEFINE_MUTEX(j714c_mmio_lock);
++static char j714c_mmio_out[4096];
++
++static bool j714c_mmio_allowed(phys_addr_t a, size_t len)
++{
++	for (int i = 0; i < ARRAY_SIZE(j714c_mmio_allow); i++)
++		if (a >= j714c_mmio_allow[i].start &&
++		    a + len <= j714c_mmio_allow[i].end)
++			return true;
++	return false;
++}
++
++static ssize_t j714c_mmio_write(struct file *f, const char __user *ubuf,
++				size_t len, loff_t *ppos)
++{
++	char buf[96], op;
++	unsigned long long addr, arg = 1;
++	void __iomem *p;
++	size_t n = 0;
++	int args;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = 0;
++
++	args = sscanf(buf, "%c %llx %llx", &op, &addr, &arg);
++	if (args < 2 || (addr & 3))
++		return -EINVAL;
++
++	mutex_lock(&j714c_mmio_lock);
++	j714c_mmio_out[0] = 0;
++	if (op == 'r') {
++		if (args < 3)
++			arg = 1;
++		arg = min_t(unsigned long long, arg, 64);
++		if (!j714c_mmio_allowed(addr, arg * 4)) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -EPERM;
++		}
++		p = ioremap_np(addr, arg * 4);
++		if (!p) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -ENOMEM;
++		}
++		for (unsigned long long i = 0; i < arg; i++) {
++			if (i % 4 == 0)
++				n += scnprintf(j714c_mmio_out + n, sizeof(j714c_mmio_out) - n,
++					       "%s%llx:", i ? "\n" : "", addr + i * 4);
++			n += scnprintf(j714c_mmio_out + n, sizeof(j714c_mmio_out) - n,
++				       " %08x", readl(p + i * 4));
++		}
++		scnprintf(j714c_mmio_out + n, sizeof(j714c_mmio_out) - n, "\n");
++		iounmap(p);
++	} else if (op == 'q' && !(addr & 7)) {
++		if (args < 3)
++			arg = 1;
++		arg = min_t(unsigned long long, arg, 32);
++		if (!j714c_mmio_allowed(addr, arg * 8)) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -EPERM;
++		}
++		p = ioremap_np(addr, arg * 8);
++		if (!p) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -ENOMEM;
++		}
++		for (unsigned long long i = 0; i < arg; i++)
++			n += scnprintf(j714c_mmio_out + n, sizeof(j714c_mmio_out) - n,
++				       "%llx: %016llx\n", addr + i * 8, readq(p + i * 8));
++		iounmap(p);
++	} else if (op == 'Q' && args == 3 && !(addr & 7)) {
++		if (!j714c_mmio_allowed(addr, 8)) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -EPERM;
++		}
++		p = ioremap_np(addr, 8);
++		if (!p) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -ENOMEM;
++		}
++		writeq(arg, p);
++		scnprintf(j714c_mmio_out, sizeof(j714c_mmio_out), "%llx: wrote %016llx, now %016llx\n",
++			  addr, arg, readq(p));
++		iounmap(p);
++	} else if (op == 'w' && args == 3) {
++		if (!j714c_mmio_allowed(addr, 4)) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -EPERM;
++		}
++		p = ioremap_np(addr, 4);
++		if (!p) {
++			mutex_unlock(&j714c_mmio_lock);
++			return -ENOMEM;
++		}
++		writel(arg, p);
++		scnprintf(j714c_mmio_out, sizeof(j714c_mmio_out), "%llx: wrote %08llx, now %08x\n",
++			  addr, arg, readl(p));
++		iounmap(p);
++	} else {
++		mutex_unlock(&j714c_mmio_lock);
++		return -EINVAL;
++	}
++	mutex_unlock(&j714c_mmio_lock);
++	return len;
++}
++
++static int j714c_mmio_show(struct seq_file *s, void *unused)
++{
++	mutex_lock(&j714c_mmio_lock);
++	seq_puts(s, j714c_mmio_out);
++	mutex_unlock(&j714c_mmio_lock);
++	return 0;
++}
++
++static int j714c_mmio_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, j714c_mmio_show, NULL);
++}
++
++static const struct file_operations j714c_mmio_fops = {
++	.open = j714c_mmio_open,
++	.read = seq_read,
++	.write = j714c_mmio_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int __init j714c_mmio_init(void)
++{
++	struct dentry *dir = debugfs_create_dir("j714c", NULL);
++
++	debugfs_create_file("mmio", 0600, dir, NULL, &j714c_mmio_fops);
++	return 0;
++}
++late_initcall(j714c_mmio_init);
+diff --git a/drivers/soc/apple/j714c-smp.c b/drivers/soc/apple/j714c-smp.c
+new file mode 100644
+index 000000000..566166dfe
+--- /dev/null
++++ b/drivers/soc/apple/j714c-smp.c
+@@ -0,0 +1,494 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * j714c bring-up: marker stub at the (locked) reset vector of the secondary
++ * cores, to see whether a core start request makes a core run at all.
++ */
++#include <linux/debugfs.h>
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/uaccess.h>
++#include <asm/cacheflush.h>
++#include <asm/sections.h>
++#include <asm/sysreg.h>
++
++/* Apple fast IPI request registers (as drivers/irqchip/irq-apple-aic.c) */
++#define J714C_IPI_RR_LOCAL	sys_reg(3, 5, 15, 0, 0)
++#define J714C_IPI_RR_GLOBAL	sys_reg(3, 5, 15, 0, 1)
++
++#define J714C_CPU0_IMPL		0x210050000ULL
++#define J714C_STUB_SIZE		SZ_16K
++#define J714C_MARK_OFF		0x100
++#define J714C_SLOTS		64
++
++/* stub.S: mrs mpidr/CurrentEL, slot = Aff1 * 8 + Aff0, store, dsb, wfe loop */
++static const u32 j714c_stub[] = {
++	0xd53800a0, 0xd5384244, 0x92400802, 0xd3482803,
++	0x8b030c42, 0x10000761, 0x8b021021, 0xf9000020,
++	0xd2ab4b45, 0xaa0400a5, 0xf9000425, 0xd5033f9f,
++	0xd503205f, 0x17ffffff,
++};
++
++static DEFINE_MUTEX(j714c_smp_lock);
++static char j714c_smp_out[2048];
++static void *j714c_stub_va;
++static phys_addr_t j714c_stub_pa;
++static struct debugfs_blob_wrapper j714c_adt;
++/* phys_initrd_* are __initdata: copied at init time */
++static phys_addr_t j714c_initrd_start, j714c_initrd_size;
++
++static bool j714c_overlaps(phys_addr_t a, phys_addr_t len, phys_addr_t b, phys_addr_t blen)
++{
++	return blen && a < b + blen && b < a + len;
++}
++
++static int j714c_smp_stub(void)
++{
++	struct device_node *np;
++	struct reserved_mem *rmem;
++	void __iomem *impl;
++	phys_addr_t pa;
++	u64 rvbar;
++	void *va;
++	u32 old[4], now[4];
++
++	impl = ioremap_np(J714C_CPU0_IMPL, 8);
++	if (!impl)
++		return -ENOMEM;
++	rvbar = readl(impl) | (u64)readl(impl + 4) << 32;
++	iounmap(impl);
++	pa = rvbar & GENMASK_ULL(47, 14);
++
++	np = of_find_node_by_path("/reserved-memory/j714c-rvbar@10004000000");
++	rmem = np ? of_reserved_mem_lookup(np) : NULL;
++	of_node_put(np);
++	if (!rmem || pa < rmem->base || pa + J714C_STUB_SIZE > rmem->base + rmem->size) {
++		scnprintf(j714c_smp_out, sizeof(j714c_smp_out),
++			  "RVBAR %016llx: page %pa outside the reserved range, not touched\n",
++			  rvbar, &pa);
++		return 0;
++	}
++	if (j714c_overlaps(pa, J714C_STUB_SIZE, __pa_symbol(_text),
++			   __pa_symbol(_end) - __pa_symbol(_text)) ||
++	    j714c_overlaps(pa, J714C_STUB_SIZE, j714c_initrd_start, j714c_initrd_size)) {
++		scnprintf(j714c_smp_out, sizeof(j714c_smp_out),
++			  "RVBAR %016llx: page %pa overlaps the kernel or initramfs, not touched\n",
++			  rvbar, &pa);
++		return 0;
++	}
++
++	va = memremap(pa, J714C_STUB_SIZE, MEMREMAP_WB);
++	if (!va)
++		return -ENOMEM;
++	/* what was there (stage 1 m1n1), as seen in DRAM */
++	dcache_inval_poc((unsigned long)va, (unsigned long)va + 16);
++	memcpy(old, va, sizeof(old));
++	memset(va, 0, J714C_STUB_SIZE);
++	memcpy(va, j714c_stub, sizeof(j714c_stub));
++	dcache_clean_inval_poc((unsigned long)va, (unsigned long)va + J714C_STUB_SIZE);
++	/* read back from DRAM: a write-protected range (AMCC/CTRR) drops the stub */
++	memcpy(now, va, sizeof(now));
++	if (j714c_stub_va)
++		memunmap(j714c_stub_va);
++	j714c_stub_va = va;
++	j714c_stub_pa = pa;
++	scnprintf(j714c_smp_out, sizeof(j714c_smp_out),
++		  "RVBAR %016llx: stub written at %pa (reserved %pa+%pa)\n"
++		  "before: %08x %08x %08x %08x\n"
++		  "after:  %08x %08x %08x %08x (%s)\n",
++		  rvbar, &pa, &rmem->base, &rmem->size,
++		  old[0], old[1], old[2], old[3], now[0], now[1], now[2], now[3],
++		  memcmp(now, j714c_stub, sizeof(now)) ? "STUB NOT IN DRAM" : "stub in DRAM");
++	return 0;
++}
++
++/* MMIO marker (smp-try15): clear bit 17 of the W1C start mask 0x280688004, then loop */
++static const u32 j714c_marker[] = {
++	0xd2800081, 0xf2b00d01, 0xf2c00041, 0x52a00042, 0xb9000022, 0xd5033f9f, 0x14000000,
++};
++
++/* map [pa, pa + len) of the reserved range, refusing the kernel image and the initramfs */
++static void *j714c_smp_map(phys_addr_t pa, size_t len)
++{
++	struct device_node *np;
++	struct reserved_mem *rmem;
++
++	np = of_find_node_by_path("/reserved-memory/j714c-rvbar@10004000000");
++	rmem = np ? of_reserved_mem_lookup(np) : NULL;
++	of_node_put(np);
++	if (!rmem || !len || (pa & 3) || pa < rmem->base || pa + len > rmem->base + rmem->size ||
++	    j714c_overlaps(pa, len, __pa_symbol(_text), __pa_symbol(_end) - __pa_symbol(_text)) ||
++	    j714c_overlaps(pa, len, j714c_initrd_start, j714c_initrd_size))
++		return NULL;
++	return memremap(pa, len, MEMREMAP_WB);
++}
++
++static int j714c_smp_fill(phys_addr_t pa, size_t len)
++{
++	size_t n = len / 4, m = ARRAY_SIZE(j714c_marker);
++	u32 *p;
++
++	if (n < m || len > SZ_1M)
++		return -EINVAL;
++	p = j714c_smp_map(pa, len);
++	if (!p)
++		return -EPERM;
++	for (size_t i = 0; i < n - m; i++)
++		p[i] = 0xd503201f;	/* nop */
++	memcpy(p + n - m, j714c_marker, sizeof(j714c_marker));
++	dcache_clean_inval_poc((unsigned long)p, (unsigned long)p + len);
++	scnprintf(j714c_smp_out, sizeof(j714c_smp_out),
++		  "%pa..+%zx: %zu nops + marker, first %08x last %08x\n", &pa, len, n - m, p[0],
++		  p[n - 1]);
++	memunmap(p);
++	return 0;
++}
++
++static int j714c_smp_rphys(phys_addr_t pa, size_t n)
++{
++	size_t o = 0;
++	u32 *p;
++
++	p = j714c_smp_map(pa, n * 4);
++	if (!p)
++		return -EPERM;
++	dcache_inval_poc((unsigned long)p, (unsigned long)(p + n));
++	for (size_t i = 0; i < n; i++) {
++		if (i % 8 == 0)
++			o += scnprintf(j714c_smp_out + o, sizeof(j714c_smp_out) - o, "%s%llx:",
++				       i ? "\n" : "", (unsigned long long)pa + i * 4);
++		o += scnprintf(j714c_smp_out + o, sizeof(j714c_smp_out) - o, " %08x", p[i]);
++	}
++	scnprintf(j714c_smp_out + o, sizeof(j714c_smp_out) - o, "\n");
++	memunmap(p);
++	return 0;
++}
++
++static void j714c_smp_show(void)
++{
++	u64 *mark;
++	size_t n;
++	int found = 0;
++
++	if (!j714c_stub_va) {
++		scnprintf(j714c_smp_out, sizeof(j714c_smp_out), "no stub (echo stub first)\n");
++		return;
++	}
++	mark = j714c_stub_va + J714C_MARK_OFF;
++	dcache_inval_poc((unsigned long)mark, (unsigned long)(mark + 2 * J714C_SLOTS));
++	n = scnprintf(j714c_smp_out, sizeof(j714c_smp_out), "stub at %pa\n", &j714c_stub_pa);
++	for (int i = 0; i < J714C_SLOTS; i++) {
++		if (!mark[2 * i] && !mark[2 * i + 1])
++			continue;
++		found++;
++		n += scnprintf(j714c_smp_out + n, sizeof(j714c_smp_out) - n,
++			       "slot %2d (cluster %d core %d): MPIDR %016llx  EL%llu  tag %08llx\n",
++			       i, i / 8, i % 8, mark[2 * i], (mark[2 * i + 1] >> 2) & 3,
++			       mark[2 * i + 1] >> 16);
++	}
++	scnprintf(j714c_smp_out + n, sizeof(j714c_smp_out) - n, "%d core(s) reached the stub\n",
++		  found);
++}
++
++static ssize_t j714c_smp_write(struct file *f, const char __user *ubuf, size_t len,
++			       loff_t *ppos)
++{
++	char buf[32];
++	unsigned long long v, w;
++	int ret = 0;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = 0;
++
++	mutex_lock(&j714c_smp_lock);
++	j714c_smp_out[0] = 0;
++	if (sysfs_streq(buf, "stub"))
++		ret = j714c_smp_stub();
++	else if (sysfs_streq(buf, "show"))
++		j714c_smp_show();
++	else if (sscanf(buf, "poke %llx %llx", &v, &w) == 2) {
++		/* replace one 32-bit word of the stub page (e.g. other code at the reset vector) */
++		if (!j714c_stub_va || v >= J714C_STUB_SIZE || (v & 3)) {
++			ret = -EINVAL;
++		} else {
++			u32 *p = j714c_stub_va + v;
++
++			*p = w;
++			dcache_clean_inval_poc((unsigned long)p, (unsigned long)(p + 1));
++			scnprintf(j714c_smp_out, sizeof(j714c_smp_out), "stub+%llx = %08x\n", v, *p);
++		}
++	} else if (sscanf(buf, "peek %llx %llx", &v, &w) >= 1) {
++		/* dump 32-bit words of the stub page as seen in DRAM */
++		size_t n = 0;
++
++		if (sscanf(buf, "peek %llx %llx", &v, &w) < 2)
++			w = 4;
++		w = min_t(unsigned long long, w, 64);
++		if (!j714c_stub_va || (v & 3) || v + w * 4 > J714C_STUB_SIZE) {
++			ret = -EINVAL;
++		} else {
++			u32 *p = j714c_stub_va + v;
++
++			dcache_inval_poc((unsigned long)p, (unsigned long)(p + w));
++			for (unsigned long long i = 0; i < w; i++) {
++				if (i % 8 == 0)
++					n += scnprintf(j714c_smp_out + n, sizeof(j714c_smp_out) - n,
++						       "%sstub+%03llx:", i ? "\n" : "", v + i * 4);
++				n += scnprintf(j714c_smp_out + n, sizeof(j714c_smp_out) - n, " %08x", p[i]);
++			}
++			scnprintf(j714c_smp_out + n, sizeof(j714c_smp_out) - n, "\n");
++		}
++	} else if (sscanf(buf, "fill %llx %llx", &v, &w) == 2) {
++		/*
++		 * Fill [v, v + w) of the reserved range with NOPs (a slide) and put the MMIO
++		 * marker at its end: a core that starts anywhere in the range slides into it.
++		 */
++		ret = j714c_smp_fill(v, w);
++	} else if (sscanf(buf, "rphys %llx %llx", &v, &w) >= 1) {
++		if (sscanf(buf, "rphys %llx %llx", &v, &w) < 2)
++			w = 4;
++		ret = j714c_smp_rphys(v, min_t(unsigned long long, w, 64));
++	} else if (sysfs_streq(buf, "sev")) {
++		dsb(sy);
++		sev();
++		scnprintf(j714c_smp_out, sizeof(j714c_smp_out), "sev sent\n");
++	} else if (sscanf(buf, "ipig %llx", &v) == 1) {
++		/* fast IPI: bits 7:0 core, 23:16 cluster */
++		write_sysreg_s(v, J714C_IPI_RR_GLOBAL);
++		isb();
++		scnprintf(j714c_smp_out, sizeof(j714c_smp_out), "global IPI %llx sent (my MPIDR %llx)\n",
++			  v, read_cpuid_mpidr());
++	} else if (sscanf(buf, "ipil %llx", &v) == 1) {
++		write_sysreg_s(v, J714C_IPI_RR_LOCAL);
++		isb();
++		scnprintf(j714c_smp_out, sizeof(j714c_smp_out), "local IPI %llx sent (my MPIDR %llx)\n",
++			  v, read_cpuid_mpidr());
++	}
++	else
++		ret = -EINVAL;
++	mutex_unlock(&j714c_smp_lock);
++	return ret ? ret : len;
++}
++
++/*
++ * Read-only access to system registers of the boot core: the architectural
++ * RVBAR_EL2 and Apple's CTRR/CTXR (read-only/execute-only region) registers
++ * (encodings from m1n1 cpu_regs.h). One register per write, without a lock: an
++ * encoding this core does not implement traps as UNDEF and oopses only the
++ * writing process.
++ */
++static const char *const j714c_sysregs[] = {
++	"RVBAR_EL2",
++	"CTRR_LOCK/B_CTL_EL1 s3_4_c15_c2_2",
++	"CTRR_A_LWR_EL1 s3_4_c15_c2_3",
++	"CTRR_A_UPR_EL1 s3_4_c15_c2_4",
++	"CTRR_A_CTL_EL1 s3_4_c15_c2_5",
++	"CTRR_C_LWR_EL1",
++	"CTRR_C_UPR_EL1",
++	"CTRR_D_LWR_EL1",
++	"CTRR_D_UPR_EL1",
++	"CTRR_C_CTL_EL1",
++	"CTRR_D_CTL_EL1",
++	"CTRR_C_LWR_EL2",
++	"CTRR_C_UPR_EL2",
++	"CTRR_D_LWR_EL2",
++	"CTRR_D_UPR_EL2",
++	"CTRR_C_LWR_EL12",
++	"CTRR_C_UPR_EL12",
++	"CTRR_C_CTL_EL12",
++	"CTXR_A_LWR_EL1",
++	"CTXR_A_UPR_EL1",
++	"CTXR_B_LWR_EL1",
++	"CTXR_B_UPR_EL1",
++	"CTXR_C_LWR_EL1",
++	"CTXR_C_UPR_EL1",
++	"CTXR_D_LWR_EL1",
++	"CTXR_D_UPR_EL1",
++	"CTXR_A_CTL_EL1",
++	"CTXR_B_CTL_EL1",
++	"CTXR_C_CTL_EL1",
++	"CTXR_D_CTL_EL1",
++	"ACC_CTRR_A_CTL_EL2",
++	"ACC_CTRR_B_CTL_EL2",
++	"ACC_CTRR_C_LWR_EL2",
++	"ACC_CTRR_C_UPR_EL2",
++	"ACC_CTRR_D_LWR_EL2",
++	"ACC_CTRR_D_UPR_EL2",
++	"ACC_CTRR_C_CTL_EL2",
++	"ACC_CTRR_D_CTL_EL2",
++	"ACC_CTXR_A_LWR_EL2",
++	"ACC_CTXR_A_UPR_EL2",
++	"ACC_CTXR_B_LWR_EL2",
++	"ACC_CTXR_B_UPR_EL2",
++	"ACC_CTXR_C_LWR_EL2",
++	"ACC_CTXR_C_UPR_EL2",
++	"ACC_CTXR_D_LWR_EL2",
++	"ACC_CTXR_D_UPR_EL2",
++	"ACC_CTXR_A_CTL_EL2",
++	"ACC_CTXR_B_CTL_EL2",
++	"ACC_CTXR_C_CTL_EL2",
++	"ACC_CTXR_D_CTL_EL2",
++
++};
++static char j714c_sysreg_out[128];
++
++/* mrs needs the encoding at build time: one case per table entry */
++static u64 j714c_read_sysreg(int i)
++{
++	switch (i) {
++	case 0: return read_sysreg_s(sys_reg(3, 4, 12, 0, 1));
++	case 1: return read_sysreg_s(sys_reg(3, 4, 15, 2, 2));
++	case 2: return read_sysreg_s(sys_reg(3, 4, 15, 2, 3));
++	case 3: return read_sysreg_s(sys_reg(3, 4, 15, 2, 4));
++	case 4: return read_sysreg_s(sys_reg(3, 4, 15, 2, 5));
++	case 5: return read_sysreg_s(sys_reg(3, 0, 11, 0, 0));
++	case 6: return read_sysreg_s(sys_reg(3, 0, 11, 0, 1));
++	case 7: return read_sysreg_s(sys_reg(3, 0, 11, 0, 2));
++	case 8: return read_sysreg_s(sys_reg(3, 0, 11, 0, 3));
++	case 9: return read_sysreg_s(sys_reg(3, 0, 11, 1, 4));
++	case 10: return read_sysreg_s(sys_reg(3, 0, 11, 1, 5));
++	case 11: return read_sysreg_s(sys_reg(3, 0, 11, 1, 0));
++	case 12: return read_sysreg_s(sys_reg(3, 0, 11, 1, 1));
++	case 13: return read_sysreg_s(sys_reg(3, 0, 11, 1, 2));
++	case 14: return read_sysreg_s(sys_reg(3, 0, 11, 1, 3));
++	case 15: return read_sysreg_s(sys_reg(3, 0, 11, 0, 4));
++	case 16: return read_sysreg_s(sys_reg(3, 0, 11, 0, 5));
++	case 17: return read_sysreg_s(sys_reg(3, 0, 11, 1, 6));
++	case 18: return read_sysreg_s(sys_reg(3, 0, 11, 2, 2));
++	case 19: return read_sysreg_s(sys_reg(3, 0, 11, 2, 3));
++	case 20: return read_sysreg_s(sys_reg(3, 0, 11, 2, 4));
++	case 21: return read_sysreg_s(sys_reg(3, 0, 11, 2, 5));
++	case 22: return read_sysreg_s(sys_reg(3, 0, 11, 2, 6));
++	case 23: return read_sysreg_s(sys_reg(3, 0, 11, 2, 7));
++	case 24: return read_sysreg_s(sys_reg(3, 0, 11, 3, 0));
++	case 25: return read_sysreg_s(sys_reg(3, 0, 11, 3, 1));
++	case 26: return read_sysreg_s(sys_reg(3, 0, 11, 5, 2));
++	case 27: return read_sysreg_s(sys_reg(3, 0, 11, 5, 3));
++	case 28: return read_sysreg_s(sys_reg(3, 0, 11, 5, 4));
++	case 29: return read_sysreg_s(sys_reg(3, 0, 11, 5, 5));
++	case 30: return read_sysreg_s(sys_reg(3, 4, 15, 11, 4));
++	case 31: return read_sysreg_s(sys_reg(3, 4, 15, 11, 5));
++	case 32: return read_sysreg_s(sys_reg(3, 0, 11, 6, 6));
++	case 33: return read_sysreg_s(sys_reg(3, 0, 11, 6, 7));
++	case 34: return read_sysreg_s(sys_reg(3, 0, 11, 7, 0));
++	case 35: return read_sysreg_s(sys_reg(3, 0, 11, 7, 1));
++	case 36: return read_sysreg_s(sys_reg(3, 0, 11, 8, 2));
++	case 37: return read_sysreg_s(sys_reg(3, 0, 11, 8, 3));
++	case 38: return read_sysreg_s(sys_reg(3, 0, 11, 7, 2));
++	case 39: return read_sysreg_s(sys_reg(3, 0, 11, 7, 3));
++	case 40: return read_sysreg_s(sys_reg(3, 0, 11, 7, 4));
++	case 41: return read_sysreg_s(sys_reg(3, 0, 11, 7, 5));
++	case 42: return read_sysreg_s(sys_reg(3, 0, 11, 7, 6));
++	case 43: return read_sysreg_s(sys_reg(3, 0, 11, 7, 7));
++	case 44: return read_sysreg_s(sys_reg(3, 0, 11, 8, 0));
++	case 45: return read_sysreg_s(sys_reg(3, 0, 11, 8, 1));
++	case 46: return read_sysreg_s(sys_reg(3, 0, 11, 8, 4));
++	case 47: return read_sysreg_s(sys_reg(3, 0, 11, 8, 5));
++	case 48: return read_sysreg_s(sys_reg(3, 0, 11, 8, 6));
++	case 49: return read_sysreg_s(sys_reg(3, 0, 11, 8, 7));
++
++	default: return 0;
++	}
++}
++
++static ssize_t j714c_sysreg_write(struct file *f, const char __user *ubuf, size_t len,
++				  loff_t *ppos)
++{
++	char buf[16];
++	unsigned int i;
++
++	if (len >= sizeof(buf) || copy_from_user(buf, ubuf, len))
++		return -EINVAL;
++	buf[len] = 0;
++	if (kstrtouint(strim(buf), 0, &i))
++		return -EINVAL;
++	if (i >= ARRAY_SIZE(j714c_sysregs)) {
++		scnprintf(j714c_sysreg_out, sizeof(j714c_sysreg_out), "end\n");
++		return len;
++	}
++	/* mark first: if the read traps, cat shows which register it was */
++	scnprintf(j714c_sysreg_out, sizeof(j714c_sysreg_out), "%2u %-34s TRAPPED\n", i,
++		  j714c_sysregs[i]);
++	scnprintf(j714c_sysreg_out, sizeof(j714c_sysreg_out), "%2u %-34s %016llx\n", i,
++		  j714c_sysregs[i], j714c_read_sysreg(i));
++	return len;
++}
++
++static ssize_t j714c_sysreg_read(struct file *f, char __user *ubuf, size_t len, loff_t *ppos)
++{
++	return simple_read_from_buffer(ubuf, len, ppos, j714c_sysreg_out, strlen(j714c_sysreg_out));
++}
++
++static const struct file_operations j714c_sysreg_fops = {
++	.write = j714c_sysreg_write,
++	.read = j714c_sysreg_read,
++	.llseek = default_llseek,
++};
++
++static int j714c_smp_seq_show(struct seq_file *s, void *unused)
++{
++	mutex_lock(&j714c_smp_lock);
++	seq_puts(s, j714c_smp_out);
++	mutex_unlock(&j714c_smp_lock);
++	return 0;
++}
++
++static int j714c_smp_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, j714c_smp_seq_show, NULL);
++}
++
++static const struct file_operations j714c_smp_fops = {
++	.open = j714c_smp_open,
++	.read = seq_read,
++	.write = j714c_smp_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int __init j714c_smp_init(void)
++{
++	struct dentry *dir = debugfs_create_dir("j714c_smp", NULL);
++	struct reserved_mem *rmem;
++	struct device_node *np;
++	u64 adt_pa, adt_size;
++
++	j714c_initrd_start = phys_initrd_start;
++	j714c_initrd_size = phys_initrd_size;
++
++	debugfs_create_file("ctl", 0600, dir, NULL, &j714c_smp_fops);
++	debugfs_create_file("sysreg", 0600, dir, NULL, &j714c_sysreg_fops);
++
++	/*
++	 * Read-only copy of the ADT that iBoot handed over in raw boot mode (m1n1
++	 * passes its place in /chosen "j714c,adt"), to compare it with macOS. Only
++	 * when it lies in the reserved range: other parts of low RAM hang the bus.
++	 */
++	np = of_find_node_by_path("/reserved-memory/j714c-rvbar@10004000000");
++	rmem = np ? of_reserved_mem_lookup(np) : NULL;
++	of_node_put(np);
++	np = of_find_node_by_path("/chosen");
++	if (rmem && np && !of_property_read_u64_index(np, "j714c,adt", 0, &adt_pa) &&
++	    !of_property_read_u64_index(np, "j714c,adt", 1, &adt_size) && adt_size &&
++	    adt_size <= SZ_4M && adt_pa >= rmem->base &&
++	    adt_pa + adt_size <= rmem->base + rmem->size) {
++		j714c_adt.data = phys_to_virt(adt_pa);
++		j714c_adt.size = adt_size;
++		debugfs_create_blob("adt", 0400, dir, &j714c_adt);
++		pr_info("j714c-smp: iBoot ADT at %llx size %llx\n", adt_pa, adt_size);
++	} else {
++		pr_info("j714c-smp: no usable /chosen j714c,adt\n");
++	}
++	of_node_put(np);
++	return 0;
++}
++late_initcall(j714c_smp_init);
+diff --git a/drivers/soc/apple/pmp.rs b/drivers/soc/apple/pmp.rs
+index 9a46852a9..3fc7d7696 100644
+--- a/drivers/soc/apple/pmp.rs
++++ b/drivers/soc/apple/pmp.rs
+@@ -146,16 +146,22 @@ fn new(dev: &platform::Device<Core>) -> Result<Arc<PmpData>> {
+             GFP_KERNEL,
+         )
+     }
+-    fn start_cpu(&self, dev: &platform::Device<Core>) -> Result<()> {
++    /// Sets the run bit; returns whether the CPU was already running.
++    fn start_cpu(&self, dev: &platform::Device<Core>) -> Result<bool> {
+         let asc_mmio = self.asc_mmio.access(dev.as_ref())?.relaxed();
+         let val = asc_mmio.read32(CPU_CONTROL);
+         asc_mmio.write32(val | CPU_RUN, CPU_CONTROL);
+-        Ok(())
++        Ok(val & CPU_RUN != 0)
+     }
+-    fn start(&self) -> Result<()> {
++    fn start(&self, was_running: bool) -> Result<()> {
+         let mut guard = self.rtkit.lock();
+         let mut rtk = guard.as_mut().as_pin_mut().unwrap();
+-        rtk.as_mut().wake()?;
++        if was_running {
++            rtk.as_mut().wake()?;
++        } else {
++            // Cold start (t6050 raw boot): the firmware acks the power state itself.
++            rtk.as_mut().boot()?;
++        }
+         rtk.start_endpoint(PMP_ENDPOINT)
+     }
+     fn patch_bootargs(&self, dev: &platform::Device<Core>, patches: &[(u32, u32)]) -> Result<()> {
+@@ -435,8 +441,8 @@ fn probe(pdev: &platform::Device<Core>, _info: Option<&()>) -> impl PinInit<Self
+         };
+         let rtkit = rtkit::RtKit::<PmpData>::new(&dev, None, 0, data.clone())?;
+         *data.rtkit.lock() = Some(rtkit);
+-        data.start_cpu(pdev)?;
+-        data.start()?;
++        let was_running = data.start_cpu(pdev)?;
++        data.start(was_running)?;
+         Ok(PmpDriver(data))
+     }
+ }
+diff --git a/drivers/soc/apple/rtkit-internal.h b/drivers/soc/apple/rtkit-internal.h
+index c82065a8b..4f3ab73ab 100644
+--- a/drivers/soc/apple/rtkit-internal.h
++++ b/drivers/soc/apple/rtkit-internal.h
+@@ -43,6 +43,7 @@ struct apple_rtkit {
+ 	DECLARE_BITMAP(endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
+ 
+ 	struct apple_rtkit_shmem ioreport_buffer;
++	struct apple_rtkit_shmem sys7_buffer;
+ 	struct apple_rtkit_shmem crashlog_buffer;
+ 	struct apple_rtkit_shmem oslog_buffer;
+ 
+diff --git a/drivers/soc/apple/rtkit.c b/drivers/soc/apple/rtkit.c
+index ef0c399ea..bddd1e699 100644
+--- a/drivers/soc/apple/rtkit.c
++++ b/drivers/soc/apple/rtkit.c
+@@ -21,6 +21,7 @@ enum {
+ 	APPLE_RTKIT_EP_SYSLOG = 2,
+ 	APPLE_RTKIT_EP_DEBUG = 3,
+ 	APPLE_RTKIT_EP_IOREPORT = 4,
++	APPLE_RTKIT_EP_SYS7 = 7,
+ 	APPLE_RTKIT_EP_OSLOG = 8,
+ 	APPLE_RTKIT_EP_TRACEKIT = 0xa,
+ };
+@@ -193,6 +194,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
+ 		case APPLE_RTKIT_EP_IOREPORT:
+ 		case APPLE_RTKIT_EP_OSLOG:
+ 		case APPLE_RTKIT_EP_TRACEKIT:
++		case APPLE_RTKIT_EP_SYS7:
+ 			dev_dbg(rtk->dev,
+ 				"RTKit: Starting system endpoint 0x%02x\n", ep);
+ 			apple_rtkit_start_ep(rtk, ep);
+@@ -420,6 +422,51 @@ static void apple_rtkit_ioreport_rx(struct apple_rtkit *rtk, u64 msg)
+ 	}
+ }
+ 
++/*
++ * System endpoint 0x07: CoreAnalytics (macOS RTBuddyCoreAnalyticsEndpoint).
++ * Own layout: type 55:54 (0/1 buffer request, 2 event), size unit 53:52
++ * (1 = 4 KiB, 2 = 1 MiB, 3 = 2 MiB), count 51:44, IOVA 43:0.
++ */
++static void apple_rtkit_sys7_rx(struct apple_rtkit *rtk, u64 msg)
++{
++	struct apple_rtkit_shmem *bfr = &rtk->sys7_buffer;
++	unsigned int type = (msg >> 54) & 3, unit = (msg >> 52) & 3;
++	u64 count = (msg >> 44) & 0xff, reply;
++	size_t size = unit == 1 ? count << 12 : unit == 2 ? count << 20 :
++		      unit == 3 ? count << 21 : 0;
++
++	switch (type) {
++	case 0:
++	case 1:
++		if (!bfr->buffer && size) {
++			bfr->buffer = dma_alloc_coherent(rtk->dev, size, &bfr->iova,
++							 GFP_KERNEL);
++			if (!bfr->buffer) {
++				dev_err(rtk->dev, "RTKit: EP07 buffer of 0x%zx failed\n",
++					size);
++				return;
++			}
++			bfr->size = size;
++		}
++		if (bfr->size < SZ_1M)
++			reply = 1ULL << 52 | DIV_ROUND_UP_ULL(bfr->size, SZ_4K) << 44;
++		else
++			reply = 2ULL << 52 | DIV_ROUND_UP_ULL(bfr->size, SZ_1M) << 44;
++		reply |= 1ULL << 54 | (bfr->iova & GENMASK_ULL(43, 0));
++		dev_info(rtk->dev, "RTKit: EP07 CoreAnalytics buffer %llx -> %llx\n",
++			 msg, reply);
++		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYS7, reply, NULL, false);
++		break;
++	case 2:
++		reply = 3ULL << 54 | (msg & 0xffff00000000ULL);
++		dev_dbg(rtk->dev, "RTKit: EP07 CoreAnalytics event %llx\n", msg);
++		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYS7, reply, NULL, false);
++		break;
++	default:
++		dev_info(rtk->dev, "RTKit: EP07 message %llx\n", msg);
++	}
++}
++
+ static void apple_rtkit_syslog_rx_init(struct apple_rtkit *rtk, u64 msg)
+ {
+ 	rtk->syslog_n_entries = FIELD_GET(APPLE_RTKIT_SYSLOG_N_ENTRIES, msg);
+@@ -547,6 +594,9 @@ static void apple_rtkit_rx_work(struct work_struct *work)
+ 	case APPLE_RTKIT_EP_OSLOG:
+ 		apple_rtkit_oslog_rx(rtk, rtk_work->msg);
+ 		break;
++	case APPLE_RTKIT_EP_SYS7:
++		apple_rtkit_sys7_rx(rtk, rtk_work->msg);
++		break;
+ 	case APPLE_RTKIT_APP_ENDPOINT_START ... 0xff:
+ 		if (rtk->ops->recv_message)
+ 			rtk->ops->recv_message(rtk->cookie, rtk_work->ep,
+@@ -743,6 +793,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
+ 	flush_workqueue(rtk->wq);
+ 
+ 	apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
++	apple_rtkit_free_buffer(rtk, &rtk->sys7_buffer);
+ 	apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
+ 	apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
+ 	apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
+@@ -832,6 +883,21 @@ int apple_rtkit_boot(struct apple_rtkit *rtk)
+ 
+ 	dev_dbg(rtk->dev, "RTKit: waiting for IOP power state ACK\n");
+ 	ret = apple_rtkit_wait_for_completion(&rtk->iop_pwr_ack_completion);
++	if (ret == -ETIME) {
++		/* newer firmware (protocol 12) waits for an explicit request */
++		dev_info(rtk->dev, "RTKit: no IOP power state ACK, requesting ON\n");
++		ret = apple_rtkit_management_send(rtk,
++				APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
++				FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE,
++					   APPLE_RTKIT_PWR_STATE_ON));
++		if (ret)
++			return ret;
++		ret = wait_for_completion_interruptible_timeout(
++			&rtk->iop_pwr_ack_completion, msecs_to_jiffies(5000));
++		ret = ret < 0 ? ret : ret == 0 ? -ETIME : 0;
++		dev_info(rtk->dev, "RTKit: IOP power state after ON request: 0x%x (%d)\n",
++			 rtk->iop_power_state, ret);
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -947,6 +1013,7 @@ void apple_rtkit_free(struct apple_rtkit *rtk)
+ 	destroy_workqueue(rtk->wq);
+ 
+ 	apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
++	apple_rtkit_free_buffer(rtk, &rtk->sys7_buffer);
+ 	apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
+ 	apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
+ 	apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
+diff --git a/drivers/soc/apple/sart.c b/drivers/soc/apple/sart.c
+index 9eaf3febb..edf47a106 100644
+--- a/drivers/soc/apple/sart.c
++++ b/drivers/soc/apple/sart.c
+@@ -17,13 +17,14 @@
+ #include <linux/bitfield.h>
+ #include <linux/device.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/types.h>
+ 
+-#define APPLE_SART_MAX_ENTRIES 16
++#define APPLE_SART_MAX_ENTRIES 24
+ 
+ /* SARTv0 registers */
+ #define APPLE_SART0_CONFIG(idx)       (0x00 + 4 * (idx))
+@@ -61,6 +62,11 @@
+ 
+ #define APPLE_SART3_FLAGS_ALLOW 0xff
+ 
++/* SARTv4 registers: SARTv3 with 24 entries */
++#define APPLE_SART4_CONFIG(idx) (0x00 + 4 * (idx))
++#define APPLE_SART4_PADDR(idx)	(0x60 + 4 * (idx))
++#define APPLE_SART4_SIZE(idx)	(0xc0 + 4 * (idx))
++
+ struct apple_sart_ops {
+ 	void (*get_entry)(struct apple_sart *sart, int index, u8 *flags,
+ 			  phys_addr_t *paddr, size_t *size);
+@@ -68,6 +74,7 @@ struct apple_sart_ops {
+ 			  phys_addr_t paddr_shifted, size_t size_shifted);
+ 	/* This is probably a bitfield but the exact meaning of each bit is unknown. */
+ 	unsigned int flags_allow;
++	unsigned int num_entries;
+ 	unsigned int size_shift;
+ 	unsigned int paddr_shift;
+ 	size_t size_max;
+@@ -83,6 +90,40 @@ struct apple_sart {
+ 	unsigned long used_entries;
+ };
+ 
++#define APPLE_SART_POWER_TIMEOUT_US 100000
++
++/* Optional power gate (t6050): write 0, wait until it reads back 0 */
++static int apple_sart_power_on(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	void __iomem *base;
++	u32 offset, val;
++	int ret;
++
++	if (of_property_read_u32(dev->of_node, "apple,power-reg-offset", &offset))
++		return 0;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res || offset > resource_size(res) - 4)
++		return -EINVAL;
++
++	/* shared with the NVMe controller registers: map, do not request */
++	base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!base)
++		return -ENOMEM;
++
++	dev_info(dev, "power reg 0x%x = 0x%x\n", offset, readl(base + offset));
++	writel(0, base + offset);
++	ret = readl_poll_timeout(base + offset, val, !val, 100,
++				 APPLE_SART_POWER_TIMEOUT_US);
++	if (ret)
++		dev_err(dev, "power on timed out (0x%x)\n", val);
++	else
++		dev_info(dev, "powered on\n");
++	return ret;
++}
++
+ static void sart0_get_entry(struct apple_sart *sart, int index, u8 *flags,
+ 	phys_addr_t *paddr, size_t *size)
+ {
+@@ -111,6 +152,7 @@ static struct apple_sart_ops sart_ops_v0 = {
+ 	.get_entry = sart0_get_entry,
+ 	.set_entry = sart0_set_entry,
+ 	.flags_allow = APPLE_SART0_FLAGS_ALLOW,
++	.num_entries = 16,
+ 	.size_shift = APPLE_SART0_CONFIG_SIZE_SHIFT,
+ 	.paddr_shift = APPLE_SART0_PADDR_SHIFT,
+ 	.size_max = APPLE_SART0_CONFIG_SIZE_MAX,
+@@ -144,6 +186,7 @@ static struct apple_sart_ops sart_ops_v2 = {
+ 	.get_entry = sart2_get_entry,
+ 	.set_entry = sart2_set_entry,
+ 	.flags_allow = APPLE_SART2_FLAGS_ALLOW,
++	.num_entries = 16,
+ 	.size_shift = APPLE_SART2_CONFIG_SIZE_SHIFT,
+ 	.paddr_shift = APPLE_SART2_PADDR_SHIFT,
+ 	.size_max = APPLE_SART2_CONFIG_SIZE_MAX,
+@@ -172,6 +215,36 @@ static struct apple_sart_ops sart_ops_v3 = {
+ 	.get_entry = sart3_get_entry,
+ 	.set_entry = sart3_set_entry,
+ 	.flags_allow = APPLE_SART3_FLAGS_ALLOW,
++	.num_entries = 16,
++	.size_shift = APPLE_SART3_SIZE_SHIFT,
++	.paddr_shift = APPLE_SART3_PADDR_SHIFT,
++	.size_max = APPLE_SART3_SIZE_MAX,
++};
++
++static void sart4_get_entry(struct apple_sart *sart, int index, u8 *flags,
++			    phys_addr_t *paddr, size_t *size)
++{
++	phys_addr_t paddr_ = readl(sart->regs + APPLE_SART4_PADDR(index));
++	size_t size_ = readl(sart->regs + APPLE_SART4_SIZE(index));
++
++	*flags = readl(sart->regs + APPLE_SART4_CONFIG(index));
++	*size = size_ << APPLE_SART3_SIZE_SHIFT;
++	*paddr = paddr_ << APPLE_SART3_PADDR_SHIFT;
++}
++
++static void sart4_set_entry(struct apple_sart *sart, int index, u8 flags,
++			    phys_addr_t paddr_shifted, size_t size_shifted)
++{
++	writel(paddr_shifted, sart->regs + APPLE_SART4_PADDR(index));
++	writel(size_shifted, sart->regs + APPLE_SART4_SIZE(index));
++	writel(flags, sart->regs + APPLE_SART4_CONFIG(index));
++}
++
++static struct apple_sart_ops sart_ops_v4 = {
++	.get_entry = sart4_get_entry,
++	.set_entry = sart4_set_entry,
++	.flags_allow = APPLE_SART3_FLAGS_ALLOW,
++	.num_entries = 24,
+ 	.size_shift = APPLE_SART3_SIZE_SHIFT,
+ 	.paddr_shift = APPLE_SART3_PADDR_SHIFT,
+ 	.size_max = APPLE_SART3_SIZE_MAX,
+@@ -179,7 +252,7 @@ static struct apple_sart_ops sart_ops_v3 = {
+ 
+ static int apple_sart_probe(struct platform_device *pdev)
+ {
+-	int i;
++	int i, ret;
+ 	struct apple_sart *sart;
+ 	struct device *dev = &pdev->dev;
+ 
+@@ -194,7 +267,11 @@ static int apple_sart_probe(struct platform_device *pdev)
+ 	if (IS_ERR(sart->regs))
+ 		return PTR_ERR(sart->regs);
+ 
+-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
++	ret = apple_sart_power_on(pdev);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < sart->ops->num_entries; ++i) {
+ 		u8 flags;
+ 		size_t size;
+ 		phys_addr_t paddr;
+@@ -204,7 +281,7 @@ static int apple_sart_probe(struct platform_device *pdev)
+ 		if (!flags)
+ 			continue;
+ 
+-		dev_dbg(sart->dev,
++		dev_info(sart->dev,
+ 			"SART bootloader entry: index %02d; flags: 0x%02x; paddr: %pa; size: 0x%zx\n",
+ 			i, flags, &paddr, size);
+ 		set_bit(i, &sart->protected_entries);
+@@ -268,7 +345,7 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
+ {
+ 	int i, ret;
+ 
+-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
++	for (i = 0; i < sart->ops->num_entries; ++i) {
+ 		if (test_bit(i, &sart->protected_entries))
+ 			continue;
+ 		if (test_and_set_bit(i, &sart->used_entries))
+@@ -306,7 +383,7 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
+ 		"will remove [paddr: %pa, size: 0x%zx] from allowed regions\n",
+ 		&paddr, size);
+ 
+-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
++	for (i = 0; i < sart->ops->num_entries; ++i) {
+ 		u8 eflags;
+ 		size_t esize;
+ 		phys_addr_t epaddr;
+@@ -338,7 +415,7 @@ static void apple_sart_shutdown(struct platform_device *pdev)
+ 	struct apple_sart *sart = dev_get_drvdata(&pdev->dev);
+ 	int i;
+ 
+-	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
++	for (i = 0; i < sart->ops->num_entries; ++i) {
+ 		if (test_bit(i, &sart->protected_entries))
+ 			continue;
+ 
+@@ -347,6 +424,10 @@ static void apple_sart_shutdown(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id apple_sart_of_match[] = {
++	{
++		.compatible = "apple,t6050-sart",
++		.data = &sart_ops_v4,
++	},
+ 	{
+ 		.compatible = "apple,t6000-sart",
+ 		.data = &sart_ops_v3,
+diff --git a/drivers/spmi/spmi-apple-controller.c b/drivers/spmi/spmi-apple-controller.c
+index ec49d412a..d35fdc115 100644
+--- a/drivers/spmi/spmi-apple-controller.c
++++ b/drivers/spmi/spmi-apple-controller.c
+@@ -23,6 +23,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/mod_devicetable.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/spinlock.h>
+ #include <linux/spmi.h>
+@@ -52,8 +53,38 @@
+ #define REG_POLL_INTERVAL_US 10000
+ #define REG_POLL_TIMEOUT_US (REG_POLL_INTERVAL_US * 5)
+ 
++struct apple_spmi_regs {
++	u32 status;
++	u32 cmd;
++	u32 rsp;
++	u32 irq_mask;
++	u32 irq_ack;
++	u32 rx_empty;
++	unsigned int irq_words;	/* incl. the notify word, if any */
++	bool notify;		/* RX notify interrupt (SPMI_IRQ_NOTIFY) */
++};
++
++/* generation 0 (M1 .. M3) */
++static const struct apple_spmi_regs apple_spmi_regs_gen0 = {
++	.status = 0x0, .cmd = 0x4, .rsp = 0x8,
++	.irq_mask = 0x20, .irq_ack = 0x60,
++	.rx_empty = BIT(24),
++	.irq_words = SPMI_NUM_IRQS / 32,
++	.notify = true,
++};
++
++/* generation 4 (t6050): layout from macOS AppleGen4SPMIHandler::initHandler */
++static const struct apple_spmi_regs apple_spmi_regs_gen4 = {
++	.status = 0x200, .cmd = 0x210, .rsp = 0x220,
++	.irq_mask = 0x400, .irq_ack = 0x600,
++	.rx_empty = BIT(30),
++	.irq_words = SPMI_NUM_PERIPHERAL_IRQS / 32,
++	.notify = false,
++};
++
+ struct apple_spmi {
+ 	void __iomem *regs;
++	const struct apple_spmi_regs *r;
+ 	struct mutex fifo_lock;
+ 	struct completion fifo_rx;
+ 	struct irq_domain *irqd;
+@@ -70,21 +101,21 @@ struct apple_spmi {
+ 
+ static void apple_spmi_irq_ack_raw(struct apple_spmi *spmi, u32 irq)
+ {
+-	u32 __iomem *reg = spmi->regs + SPMI_IRQ_ACK_BASE + (irq / 32) * 4;
++	u32 __iomem *reg = spmi->regs + spmi->r->irq_ack + (irq / 32) * 4;
+ 
+ 	writel(BIT(irq % 32), reg);
+ }
+ 
+ static void apple_spmi_irq_mask_raw(struct apple_spmi *spmi, u32 irq)
+ {
+-	u32 __iomem *reg = spmi->regs + SPMI_IRQ_MASK_BASE + (irq / 32) * 4;
++	u32 __iomem *reg = spmi->regs + spmi->r->irq_mask + (irq / 32) * 4;
+ 
+ 	writel(readl(reg) & ~BIT(irq % 32), reg);
+ }
+ 
+ static void apple_spmi_irq_unmask_raw(struct apple_spmi *spmi, u32 irq)
+ {
+-	u32 __iomem *reg = spmi->regs + SPMI_IRQ_MASK_BASE + (irq / 32) * 4;
++	u32 __iomem *reg = spmi->regs + spmi->r->irq_mask + (irq / 32) * 4;
+ 
+ 	writel(readl(reg) | BIT(irq % 32), reg);
+ }
+@@ -135,12 +166,12 @@ static int apple_spmi_wait_rx_not_empty(struct spmi_controller *ctrl)
+ 			usecs_to_jiffies(REG_POLL_TIMEOUT_US));
+ 		if (!ret)
+ 			ret = -ETIMEDOUT;
+-		else if (readl(spmi->regs + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY)
++		else if (readl(spmi->regs + spmi->r->status) & spmi->r->rx_empty)
+ 			ret = -EIO;
+ 		else
+ 			ret = 0;
+ 	} else {
+-		ret = poll_reg(spmi, SPMI_STATUS_REG, status, !(status & SPMI_RX_FIFO_EMPTY));
++		ret = poll_reg(spmi, spmi->r->status, status, !(status & spmi->r->rx_empty));
+ 	}
+ 
+ 	if (ret) {
+@@ -166,19 +197,19 @@ static int spmi_raw_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
+ 	guard(mutex)(&spmi->fifo_lock);
+ 
+ 	if (spmi->prev_fail) {
+-		writel(SPMI_ACT_FIFO_FLUSH, spmi->regs + SPMI_RSP_REG);
++		writel(SPMI_ACT_FIFO_FLUSH, spmi->regs + spmi->r->rsp);
+ 		apple_spmi_irq_ack_raw(spmi, SPMI_IRQ_NOTIFY);
+ 		spmi->prev_fail = false;
+ 	}
+ 	reinit_completion(&spmi->fifo_rx);
+ 
+-	writel(spmi_cmd, spmi->regs + SPMI_CMD_REG);
++	writel(spmi_cmd, spmi->regs + spmi->r->cmd);
+ 
+ 	while (i < len) {
+ 		j = min_t(size_t, sizeof(spmi_cmd), len - i);
+ 		spmi_cmd = 0;
+ 		memcpy(&spmi_cmd, buf + i, j);
+-		writel(spmi_cmd, spmi->regs + SPMI_CMD_REG);
++		writel(spmi_cmd, spmi->regs + spmi->r->cmd);
+ 		i += j;
+ 	}
+ 
+@@ -186,23 +217,23 @@ static int spmi_raw_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
+ 	if (ret)
+ 		return ret;
+ 
+-	reply = readl(spmi->regs + SPMI_RSP_REG);
++	reply = readl(spmi->regs + spmi->r->rsp);
+ 
+ 	/* Read SPMI data reply */
+ 	while (len_read < ilen) {
+-		if (readl(spmi->regs + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY) {
++		if (readl(spmi->regs + spmi->r->status) & spmi->r->rx_empty) {
+ 			spmi->prev_fail = true;
+ 			dev_err_ratelimited(&ctrl->dev,
+ 					    "FIFO lacks reply data, controller stuck?\n");
+ 			return -EIO;
+ 		}
+-		rsp = readl(spmi->regs + SPMI_RSP_REG);
++		rsp = readl(spmi->regs + spmi->r->rsp);
+ 		i = min_t(size_t, sizeof(spmi_cmd), ilen - len_read);
+ 		memcpy(ibuf + len_read, &rsp, i);
+ 		len_read += i;
+ 	}
+ 
+-	if (!(readl(spmi->regs + SPMI_STATUS_REG) & SPMI_RX_FIFO_EMPTY)) {
++	if (!(readl(spmi->regs + spmi->r->status) & spmi->r->rx_empty)) {
+ 		dev_warn(&ctrl->dev, "FIFO has extra data\n");
+ 		spmi->prev_fail = true;
+ 	}
+@@ -363,7 +394,8 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
+ 	unsigned long val, offset, bit;
+ 
+ 	chained_irq_enter(chip, desc);
+-	val = readl(spmi->regs + SPMI_IRQ_ACK_BASE + (SPMI_IRQ_NOTIFY / 32) * 4);
++	val = spmi->r->notify ?
++		readl(spmi->regs + spmi->r->irq_ack + (SPMI_IRQ_NOTIFY / 32) * 4) : 0;
+ 	if (val & BIT(SPMI_IRQ_NOTIFY % 32)) {
+ 		apple_spmi_irq_ack_raw(spmi, SPMI_IRQ_NOTIFY);
+ 		complete(&spmi->fifo_rx);
+@@ -371,7 +403,7 @@ static void apple_spmi_irq_handler(struct irq_desc *desc)
+ 	}
+ 
+ 	for (offset = 0; offset < SPMI_NUM_PERIPHERAL_IRQS / 8; offset += sizeof(val)) {
+-		val = readq(spmi->regs + SPMI_IRQ_ACK_BASE + offset);
++		val = readq(spmi->regs + spmi->r->irq_ack + offset);
+ 		/**
+ 		 * because of other masters in the bus, we're going to get a multitude of
+ 		 * interrupts we're not interested in. irq_resolve_mapping isn't very
+@@ -410,22 +442,23 @@ static int apple_spmi_init_irq(struct platform_device *pdev,
+ 
+ 	raw_spin_lock_init(&spmi->irq_mask_lock);
+ 
+-	for (size_t offset = 0; offset < SPMI_NUM_IRQS / 8; offset += 4) {
+-		writel(0, spmi->regs + SPMI_IRQ_MASK_BASE + offset);
+-		writel(U32_MAX, spmi->regs + SPMI_IRQ_ACK_BASE + offset);
++	for (size_t offset = 0; offset < spmi->r->irq_words * 4; offset += 4) {
++		writel(0, spmi->regs + spmi->r->irq_mask + offset);
++		writel(U32_MAX, spmi->regs + spmi->r->irq_ack + offset);
+ 	}
+ 
+ 	spmi->irqd = devm_irq_domain_instantiate(&pdev->dev, &info);
+ 	if (IS_ERR(spmi->irqd))
+ 		return PTR_ERR(spmi->irqd);
+ 
+-	spmi->notify_irq = true;
++	spmi->notify_irq = spmi->r->notify;
+ 	ret = devm_add_action(&pdev->dev, remove_chained_handler, (void *)(uintptr_t)spmi->irq);
+ 	if (ret)
+ 		return ret;
+ 
+ 	irq_set_chained_handler_and_data(spmi->irq, apple_spmi_irq_handler, spmi);
+-	apple_spmi_irq_unmask_raw(spmi, SPMI_IRQ_NOTIFY);
++	if (spmi->r->notify)
++		apple_spmi_irq_unmask_raw(spmi, SPMI_IRQ_NOTIFY);
+ 
+ 	return 0;
+ }
+@@ -448,6 +481,7 @@ static int apple_spmi_probe(struct platform_device *pdev)
+ 	spmi->regs = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(spmi->regs))
+ 		return PTR_ERR(spmi->regs);
++	spmi->r = of_device_get_match_data(&pdev->dev) ?: &apple_spmi_regs_gen0;
+ 
+ 	ctrl->dev.of_node = pdev->dev.of_node;
+ 
+@@ -473,6 +507,7 @@ static int apple_spmi_probe(struct platform_device *pdev)
+ }
+ 
+ static const struct of_device_id apple_spmi_match_table[] = {
++	{ .compatible = "apple,t6050-spmi", .data = &apple_spmi_regs_gen4 },
+ 	{ .compatible = "apple,t8103-spmi", },
+ 	{ .compatible = "apple,spmi", },
+ 	{}
+diff --git a/drivers/usb/dwc3/dwc3-apple.c b/drivers/usb/dwc3/dwc3-apple.c
+index 40c3ccfdd..1c1160229 100644
+--- a/drivers/usb/dwc3/dwc3-apple.c
++++ b/drivers/usb/dwc3/dwc3-apple.c
+@@ -8,6 +8,7 @@
+  *  - dwc3-of-simple.c Copyright (c) 2015 Texas Instruments Incorporated - https://www.ti.com
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/of.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -127,6 +128,10 @@ struct dwc3_apple {
+ #define APPLE_DWC3_CIO_PM_ENTRY_TIMER GENMASK(7, 0)
+ #define APPLE_DWC3_CIO_PM_ENTRY_TIMER_VALUE 0x10
+ 
++/* t6050 bring-up: log a step and give the console time to show it */
++#define J714C_UTRACE(dev, fmt, ...) \
++	dev_dbg((dev), "utrace: " fmt "\n", ##__VA_ARGS__)
++
+ static inline void dwc3_apple_writel(struct dwc3_apple *appledwc, u32 offset, u32 value)
+ {
+ 	writel(value, appledwc->apple_regs + offset - APPLE_DWC3_REGS_START);
+@@ -243,13 +248,16 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
+ 		return -EINVAL;
+ 	}
+ 
++	J714C_UTRACE(appledwc->dev, "init state %d: usb2 phy mode set, deassert reset", state);
+ 	ret = reset_control_deassert(appledwc->reset);
+ 	if (ret) {
+ 		dev_err(appledwc->dev, "Failed to deassert reset, err=%d\n", ret);
+ 		return ret;
+ 	}
+ 
++	J714C_UTRACE(appledwc->dev, "reset deasserted, dwc3 core init");
+ 	ret = dwc3_apple_core_init(appledwc);
++	J714C_UTRACE(appledwc->dev, "dwc3 core init: %d", ret);
+ 	if (ret)
+ 		goto reset_assert;
+ 
+@@ -270,7 +278,9 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
+ 		 */
+ 		dwc3_enable_susphy(&appledwc->dwc, true);
+ 		phy_set_mode(appledwc->dwc.usb3_generic_phy[0], PHY_MODE_USB_HOST);
++		J714C_UTRACE(appledwc->dev, "usb3 phy host mode set, xhci init");
+ 		ret = dwc3_host_init(&appledwc->dwc);
++		J714C_UTRACE(appledwc->dev, "xhci init: %d", ret);
+ 		if (ret) {
+ 			dev_err(appledwc->dev, "Failed to initialize host, ret=%d\n", ret);
+ 			goto core_exit;
+diff --git a/drivers/usb/typec/tipd/spmi.c b/drivers/usb/typec/tipd/spmi.c
+index 73575a854..afbeb9c95 100644
+--- a/drivers/usb/typec/tipd/spmi.c
++++ b/drivers/usb/typec/tipd/spmi.c
+@@ -24,8 +24,15 @@ static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
+ 	if (err)
+ 		return err;
+ 
+-	if (!wait_for_completion_timeout(&sn->select_completion, msecs_to_jiffies(100)))
+-		return -ETIMEDOUT;
++	if (sn->has_select_irq) {
++		if (!wait_for_completion_timeout(&sn->select_completion,
++						 msecs_to_jiffies(100)))
++			return -ETIMEDOUT;
++	} else {
++		/* t6050: no select interrupt, poll for the selection instead */
++		attempts = 20;
++		warned = true;
++	}
+ 
+ 	while (--attempts) {
+ 		err = spmi_register_read(sdev, 0, &val);
+@@ -185,8 +192,11 @@ static int sn201202x_probe(struct spmi_device *device)
+ 	if (tps->irq < 0)
+ 		return tps->irq;
+ 	irq_select = of_irq_get_byname(device->dev.of_node, "select");
+-	if (irq_select < 0)
++	if (irq_select == -EINVAL || irq_select == -ENODATA)
++		irq_select = 0;	/* t6050 */
++	else if (irq_select < 0)
+ 		return irq_select;
++	sn->has_select_irq = irq_select > 0;
+ 	irq_sleep = of_irq_get_byname(device->dev.of_node, "sleep");
+ 	if (irq_sleep < 0)
+ 		return irq_sleep;
+@@ -198,10 +208,12 @@ static int sn201202x_probe(struct spmi_device *device)
+ 	init_completion(&sn->sleep_completion);
+ 	init_completion(&sn->wake_completion);
+ 
+-	ret = devm_request_irq(&device->dev, irq_select, sn201202x_irq,
+-			       0, NULL, &sn->select_completion);
+-	if (ret)
+-		return ret;
++	if (sn->has_select_irq) {
++		ret = devm_request_irq(&device->dev, irq_select, sn201202x_irq,
++				       0, NULL, &sn->select_completion);
++		if (ret)
++			return ret;
++	}
+ 	ret = devm_request_irq(&device->dev, irq_sleep, sn201202x_irq,
+ 			       0, NULL, &sn->sleep_completion);
+ 	if (ret)
+diff --git a/drivers/usb/typec/tipd/tps6598x.h b/drivers/usb/typec/tipd/tps6598x.h
+index ab60aeb0c..60fcdef20 100644
+--- a/drivers/usb/typec/tipd/tps6598x.h
++++ b/drivers/usb/typec/tipd/tps6598x.h
+@@ -380,6 +380,7 @@ struct sn201202x {
+ 	struct completion sleep_completion;
+ 	struct completion wake_completion;
+ 	struct spmi_device *sdev;
++	bool has_select_irq;
+ };
+ 
+ extern const struct tipd_data tipd_cd321x_data;

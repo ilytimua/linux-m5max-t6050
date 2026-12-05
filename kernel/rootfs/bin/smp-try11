@@ -1,0 +1,45 @@
+#!/bin/sh
+# SMP bring-up experiment 11: in its last step before jumping to the OS, iBoot
+# (mBoot-18000, handoff at 0x47740) sets bit 42 in the 64-bit registers 0x2100f8100
+# and/or 0x2100f8108, depending on handoff flags. Read them (and the same offsets in
+# clusters 1 and 2); if bit 42 is clear, set it and start cores with the macOS sequence.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+rq() { echo ">> read64 $1"; echo "q $1 2" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+wq() { echo ">> write64 $1 = $2"; echo "Q $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+bit42() { echo "q $1 1" > $M && v=$(cut -d' ' -f2 $M) && [ $(( (0x$v >> 42) & 1 )) = 1 ]; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+rd 0x280688000 2
+rq 0x2100f8100
+rq 0x2110f8100
+rq 0x2120f8100
+
+for a in 0x2100f8100 0x2100f8108; do
+    if bit42 $a; then
+        echo "$a: bit 42 already set"
+    else
+        echo "=== $a: bit 42 clear -> set it"
+        echo "q $a 1" > $M; v=$(cut -d' ' -f2 $M)
+        wq $a $(printf '0x%x' $(( 0x$v | (1 << 42) )))
+    fi
+done
+echo "=== start cpu1 (cluster 0 core 1) and cpu14 (cluster 2 core 2)"
+wr 0x280688004 0x2
+wr 0x280688008 0x2
+show
+wr 0x280688004 0x4000
+wr 0x280688010 0x4
+show
+rd 0x210150018 1
+rd 0x212250018 1
+echo "=== done"

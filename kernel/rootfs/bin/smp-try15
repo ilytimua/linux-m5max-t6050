@@ -1,0 +1,41 @@
+#!/bin/sh
+# SMP bring-up experiment 15. smp-try14: the woken core's state (cpu-impl +0x100)
+# is the same for "b .", "wfi" and "wfe" at RVBAR, which suggests that the cores
+# never run our code (or that plain WFI only gates the clock). Decisive test with an
+# MMIO store (no DRAM/cache involved): the code at RVBAR writes 1<<17 (cpu17's bit,
+# never started here) to the W1C start mask 0x280688004, then loops:
+#   movz x1,#0x4; movk x1,#0x8068,lsl#16; movk x1,#0x2,lsl#32
+#   movz w2,#0x2,lsl#16; str w2,[x1]; dsb sy; b .
+# If the mask loses bit 17 (0x2xxxx -> 0x0xxxx) after cpu1 / cpu6 wakes, the core
+# executed our code. Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+st() { echo "q $1 1" > $M && cut -d' ' -f2 $M; }
+ctl() { echo "$1" > $S && cat $S; }
+wr() { echo "w $1 $2" > $M && cat $M; }
+mask() { echo "r 0x280688000 2" > $M && cat $M; }
+
+ctl stub | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+off=0
+for w in d2800081 f2b00d01 f2c00041 52a00042 b9000022 d5033f9f 14000000; do
+    ctl "poke $(printf '%x' $off) $w" > /dev/null || { echo "poke failed (old kernel?)"; exit 1; }
+    off=$((off + 4))
+done
+ctl "peek 0 8"
+echo "mask before: $(mask)"
+
+echo "=== wake cpu1 (cluster 0 core 1)"
+wr 0x280688004 0x2 > /dev/null; wr 0x280688008 0x2
+sleep 0.5
+echo "mask: $(mask)   cpu1 state $(st 0x210150100)"
+
+echo "=== wake cpu6 (cluster 1 core 0)"
+wr 0x280688004 0x40 > /dev/null; wr 0x28068800c 0x1
+sleep 0.5
+echo "mask: $(mask)   cpu6 state $(st 0x211050100)"
+echo "(bit 17 = 0x20000 gone from the mask -> a core ran the code at RVBAR)"
+echo "=== done"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read-only G17X UAT / SAPT / MMU MMIO & crashlog/__TEXT carveout probe (run as: j gp-mmu)
+OUT=/root/gpu-mmu-probe.log
+python3 /mnt/esp/j714c/gpu-mmu-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

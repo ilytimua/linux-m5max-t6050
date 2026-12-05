@@ -1,0 +1,20 @@
+#!/bin/sh
+# idle=wfisave check: power draw at idle and register/FP integrity across WFI.
+echo "--- cmdline:"; cat /proc/cmdline | tr ' ' '\n' | grep -E "^idle=|nowfxt"
+B=$(ls -d /sys/class/power_supply/*attery* 2>/dev/null | head -1)
+pw() { [ -n "$B" ] && awk -v i="$(cat $B/current_now 2>/dev/null)" -v v="$(cat $B/voltage_now 2>/dev/null)" \
+       'BEGIN{ if (i<0) i=-i; printf "battery %.2f W (status %s)\n", i*v/1e12, "'"$(cat $B/status 2>/dev/null)"'" }'; }
+echo "--- idle power (unplug the charger for a meaningful number), 5 x 4 s:"
+for n in 1 2 3 4 5; do sleep 4; pw; done
+echo "--- integrity: 18 jobs x 20 rounds of float + integer math with sleeps in between"
+t=/tmp/idle-check.$$; mkdir -p $t
+for j in $(seq 1 18); do
+  ( for r in $(seq 1 20); do
+      awk 'BEGIN{s=0; x=1.000001; for(i=1;i<=200000;i++){x=x*1.0000001+1/i; s+=int(x*1000)%97} printf "%.9f %d\n", x, s}'
+      sleep 0.$((r % 9 + 1))
+    done | sort | uniq -c > $t/$j ) &
+done
+wait
+if [ "$(cat $t/* | sort | uniq | wc -l)" = 1 ]; then echo "OK: all 360 results identical"; cat $t/1; else echo "MISMATCH:"; cat $t/* | sort | uniq -c; fi
+rm -rf $t
+echo "--- kernel errors since boot:"; dmesg | grep -iE "oops|bug:|panic|unable to handle|rcu.*stall" | head -10 || true

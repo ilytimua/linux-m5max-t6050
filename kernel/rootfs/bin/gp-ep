@@ -1,0 +1,8 @@
+#!/bin/sh
+# RTKit HELLO / EPMAP + START_EP(1, 32, 33) + clean stop & PMGR reset probe for gfx-asc & gfx1-asc (run as: j gp-ep)
+OUT=/root/gpu-ep-probe.log
+python3 /mnt/esp/j714c/gpu-rtkit-probe --start-eps --clean-stop --pmgr-reset --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

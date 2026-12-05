@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only CPU DVFS / power probe to run directly under Linux on t6050 (M5 Max).
+
+Prefers /sys/kernel/debug/j714c/mmio (kernel ioremap_np + readq) and falls back
+to /dev/mem (O_RDONLY | O_SYNC) with single 64-bit loads via mmap + ctypes.
+"""
+import argparse
+import ctypes
+import errno
+import glob
+import os
+import subprocess
+import sys
+
+PROT_READ = 0x1
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+CPU_CLUSTERS = [
+    ("M0 (cluster 0, cpu 0-5, 15 states 1344..4380 MHz)", 0x210E20000),
+    ("M1 (cluster 1, cpu 6-11, 15 states 1344..4380 MHz)", 0x211E20000),
+    ("P0 (cluster 2, cpu 12-17, 20 states 1308..4608 MHz)", 0x212E20000),
+]
+
+DVFS_OFFSETS_SAFE = [
+    ("CLUSTER_PSTATE", 0x0020),
+]
+
+DVFS_OFFSETS_STATUS = [
+    ("DVFS_STATUS", 0x0050),
+]
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True):
+        text = f"{msg}{end}"
+        sys.stdout.write(text)
+        if flush:
+            sys.stdout.flush()
+        if self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DebugfsMmioReader:
+    MMIO_PATH = "/sys/kernel/debug/j714c/mmio"
+
+    def __init__(self):
+        if not os.path.exists(self.MMIO_PATH):
+            subprocess.run(
+                ["mount", "-t", "debugfs", "none", "/sys/kernel/debug"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        if not os.path.exists(self.MMIO_PATH):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.MMIO_PATH)
+
+    def close(self):
+        pass
+
+    def read64(self, addr):
+        with open(self.MMIO_PATH, "w", encoding="ascii") as f:
+            f.write(f"q {addr:#x} 1\n")
+        with open(self.MMIO_PATH, "r", encoding="ascii") as f:
+            line = f.readline().strip()
+        if ":" not in line:
+            raise ValueError(f"unexpected mmio output: {line!r}")
+        _, val_hex = line.split(":", 1)
+        return int(val_hex.strip(), 16)
+
+
+class DevMemReader:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def read64(self, addr):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + 8 > self.page_size:
+            raise ValueError(f"unaligned 64-bit read across page boundary: {addr:#x}")
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            return ctypes.c_uint64.from_address(ptr + page_off).value
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+
+def decode_dvfs_reg(off, val):
+    if off == 0x0020:
+        desired1 = val & 0x1F
+        apsc_busy = (val >> 7) & 1
+        bit8 = (val >> 8) & 1
+        desired2 = (val >> 12) & 0xF
+        apsc_dis_m1 = (val >> 22) & 1
+        apsc_dis_m2 = (val >> 23) & 1
+        set_bit = (val >> 25) & 1
+        busy = (val >> 31) & 1
+        fixed_pll = (val >> 42) & 1
+        return (
+            f"DESIRED1={desired1} DESIRED2={desired2} APSC_BUSY={apsc_busy} BIT8={bit8} "
+            f"APSC_DIS_M1={apsc_dis_m1} APSC_DIS_M2={apsc_dis_m2} "
+            f"SET={set_bit} BUSY={busy} FIXED_PLL={fixed_pll}"
+        )
+    if off == 0x0050:
+        cur_ps_lo = val & 0xF
+        cur_ps_hi = (val >> 4) & 0xF
+        cur_ps_5b = val & 0x1F
+        return f"cur_ps_lo={cur_ps_lo} cur_ps_hi={cur_ps_hi} cur_ps_5b={cur_ps_5b}"
+    return ""
+
+
+def probe_read64(reader, log, name, addr):
+    log.write(f"  {name:18s} @ {addr:#012x}: ", end="", flush=True)
+    try:
+        val = reader.read64(addr)
+        return val, None
+    except OSError as e:
+        return None, f"{errno.errorcode.get(e.errno, e.errno)} ({e.strerror})"
+    except Exception as e:
+        return None, str(e)
+
+
+def read_sysfs_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError as e:
+        return f"<err: {e.strerror}>"
+
+
+def log_sysfs_info(log):
+    log.write("=== 1. CPU sysfs status ===")
+    online = read_sysfs_text("/sys/devices/system/cpu/online")
+    log.write(f"  online CPUs: {online}")
+
+    cpufreq_dirs = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq"))
+    log.write(f"  cpufreq sysfs dirs: {len(cpufreq_dirs)}")
+    for cdir in cpufreq_dirs[:6]:
+        gov = read_sysfs_text(os.path.join(cdir, "scaling_governor"))
+        cur = read_sysfs_text(os.path.join(cdir, "scaling_cur_freq"))
+        log.write(f"    {cdir}: governor={gov} cur_freq={cur}")
+
+    log.write("\n=== 2. Power supply sysfs ===")
+    ps_dirs = sorted(glob.glob("/sys/class/power_supply/*"))
+    if not ps_dirs:
+        log.write("  none found")
+    for pdir in ps_dirs:
+        name = os.path.basename(pdir)
+        fields = []
+        for key in ("status", "power_now", "voltage_now", "current_now", "energy_now", "charge_now"):
+            fpath = os.path.join(pdir, key)
+            if os.path.exists(fpath):
+                fields.append(f"{key}={read_sysfs_text(fpath)}")
+        if fields:
+            log.write(f"  {name}: " + " ".join(fields))
+
+
+def run_probe(args, log):
+    if not args.status_only:
+        log_sysfs_info(log)
+
+    if args.status_only:
+        offsets = DVFS_OFFSETS_STATUS
+    elif args.status:
+        offsets = DVFS_OFFSETS_SAFE + DVFS_OFFSETS_STATUS
+    else:
+        offsets = DVFS_OFFSETS_SAFE
+
+    reader = None
+    backend = None
+    try:
+        reader = DebugfsMmioReader()
+        backend = DebugfsMmioReader.MMIO_PATH
+    except OSError:
+        try:
+            reader = DevMemReader()
+            backend = "/dev/mem"
+        except OSError as e:
+            log.write(f"\nERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+            return 1
+
+    try:
+        log.write(f"\n=== 3. Cluster DVFS MMIO registers (64-bit read-only, backend: {backend}) ===")
+        for cname, base in CPU_CLUSTERS:
+            log.write(f"\n[{cname} @ {base:#x}]")
+            for rname, off in offsets:
+                val, err = probe_read64(reader, log, rname, base + off)
+                if err is not None:
+                    log.write(f"ERROR: {err}")
+                else:
+                    extra = decode_dvfs_reg(off, val)
+                    log.write(f"{val:#018x}" + (f" ({extra})" if extra else ""))
+    finally:
+        reader.close()
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read-only CPU DVFS / power probe for t6050 Linux")
+    parser.add_argument("--status", action="store_true", help="Also read +0x0050 DVFS_STATUS (unverified on t6050, may hang)")
+    parser.add_argument("--status-only", action="store_true", help="Only read +0x0050 DVFS_STATUS (unverified on t6050, may hang)")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print("This probe reads /dev/mem and must be run as root.", file=sys.stderr)
+        print("Try: sudo /mnt/esp/j714c/cpufreq-probe", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(args, log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

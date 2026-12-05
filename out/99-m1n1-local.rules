@@ -1,0 +1,9 @@
+# m1n1 proxy (USB 1209:316d): /dev/m1n1 = proxy, /dev/m1n1-sec = secondary console.
+# MODE 0666 so it also works from inside toolbox without the dialout group.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="316d", GOTO="m1n1"
+GOTO="not_m1n1"
+LABEL="m1n1"
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{bInterfaceNumber}=="00", KERNEL=="ttyACM*", SYMLINK+="m1n1"
+SUBSYSTEM=="tty", ATTRS{bInterfaceNumber}=="02", KERNEL=="ttyACM*", SYMLINK+="m1n1-sec"
+LABEL="not_m1n1"

@@ -1,0 +1,38 @@
+#!/bin/sh
+# SMP bring-up experiment 8: macOS AppleT6050PMGR::restoreACC(cluster) writes 1 to
+# ACC logical offset 0xe440f8 = CPM block (0x21ce40000) + 0x40f8 of the cluster
+# (T6050 accMapping: 0xe40000 -> pmgr reg 0x11/0x1b/0x25). Read it on all clusters,
+# set it (64-bit access), then start a core of that cluster. Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo ">> read $1 x$2"; echo "r $1 $2" > $M && cat $M; }
+rq() { echo ">> read64 $1"; echo "q $1 1" > $M && cat $M; }
+wq() { echo ">> write64 $1 = $2"; echo "Q $1 $2" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+# 64-bit registers (macOS writeACCReg -> writeReg64); a 32-bit read of +0x40f0 hung
+rq 0x210e440f8
+rq 0x211e440f8
+rq 0x212e440f8
+
+echo "=== W: PCPU cluster CPM+0x40f8 = 1, start core 16 (PCPU core 4)"
+wq 0x212e440f8 0x1
+wr 0x280688004 0x10000
+wr 0x280688010 0x10
+show
+rd 0x212450018 1
+
+echo "=== X: MCPU0 cluster CPM+0x40f8 = 1, start core 1"
+wq 0x210e440f8 0x1
+wr 0x280688004 0x2
+wr 0x280688008 0x2
+show
+rd 0x210150018 1
+echo "=== done"

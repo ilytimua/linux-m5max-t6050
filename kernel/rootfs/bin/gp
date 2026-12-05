@@ -1,0 +1,9 @@
+#!/bin/sh
+# Short wrapper for gpu-probe (run as: j gp)
+# Logs go to /root/ (NVMe write window blocks writes to ESP outside J714CLNX).
+OUT=/root/gpu-probe.log
+python3 /mnt/esp/j714c/gpu-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

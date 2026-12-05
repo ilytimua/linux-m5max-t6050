@@ -1,0 +1,15 @@
+#!/bin/sh
+# Try each multi-touch reset variant (kernel/patches/dchid_mt_reset_mode.py).
+# Usage: tp-try [modes...]   (default: 1 2 3 4 5 0). Move a finger on the trackpad while it runs.
+P=/sys/module/dockchannel_hid/parameters
+ev=$(grep -l -iE "multi-touch" /sys/class/input/event*/device/name | head -1)
+dev=/dev/input/$(basename $(dirname $(dirname "$ev")))
+echo "trackpad: $dev"
+for m in ${*:-1 2 3 4 5 0}; do
+    echo $m > $P/mt_reset_mode
+    n=$(dmesg | wc -l)
+    echo "=== mode $m"
+    timeout 14 od -An -tx1 -w24 "$dev" 2>&1 | head -3
+    dmesg | tail -n +$((n+1)) | grep -iE "multi-touch|reset|firmware|failed|ready|timed" | cut -c16- | head -8
+    if dmesg | tail -n +$((n+1)) | grep -q "multi-touch is now ready"; then echo ">>> mode $m WORKS"; break; fi
+done

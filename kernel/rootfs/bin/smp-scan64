@@ -1,0 +1,50 @@
+#!/bin/sh
+# SMP bring-up probe (read-only unless "wake"): 64-bit scan of cpu-impl, one word at
+# a time, to find registers that differ between a running and a held core.
+#   sh smp-scan64 [START] [END] [MODE] [EXTRA_HOLES]
+#     START, END  hex offsets, default 0x100 .. 0x800
+#     MODE        cpu0  - only the running cpu0
+#                 both  - cpu0 and the waiting cpu1 (default)
+#                 wake  - first wake cpu1 with the macOS start sequence, then both
+#                         (a woken core's banks are powered: +0x90 reads like cpu0)
+#     EXTRA_HOLES offsets to skip besides the built-in list, hex without 0x: "a0,1b8"
+# A read of a hole hangs the bus, and with one running core nothing can time it out,
+# so holes cannot be found safely in advance. Holes seen so far (cpu0 + waiting cpu1):
+# +0x90, +0x98, +0x120, +0x128. They may be banks of the waiting core that are not
+# powered: "cpu0" mode tells whether the running core has the same holes.
+# The console shows the offset being read and every non-zero or differing register.
+# After a hang, run again from the hung offset + 8. Run directly on the console.
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+
+st() { echo "q $1 1" > $M && cut -d' ' -f2 $M; }
+off=$((${1:-0x100}))
+end=$((${2:-0x800}))
+mode=${3:-both}
+# known true holes (hang on the running cpu0 too), plus extra ones from arg 4: "a0,1b8"
+HOLES=" 98 120 128 $(echo "${4:-}" | tr ',' ' ') "
+if [ "$mode" = wake ]; then
+    echo "w 0x280688004 0x2" > $M; echo "w 0x280688008 0x2" > $M
+    sleep 0.5
+    echo "cpu1 woken: state $(st 0x210150100)"
+fi
+echo "cpu-impl +$(printf '%x' $off)..+$(printf '%x' $end) mode $mode: '*' = cpu0 and cpu1 differ"
+while [ $off -lt $end ]; do
+    o=$(printf '%x' $off)
+    case "$HOLES" in *" $o "*) off=$((off + 8)); continue ;; esac
+    printf '>> +%s   \r' $o
+    a=$(st $(printf '0x%x' $((0x210050000 + off))))
+    if [ "$mode" = cpu0 ]; then
+        [ "$a" != "0000000000000000" ] && echo "  +$o cpu0 $a"
+    else
+        b=$(st $(printf '0x%x' $((0x210150000 + off))))
+        if [ "$a" != "$b" ]; then
+            echo "* +$o cpu0 $a cpu1 $b"
+        elif [ "$a" != "0000000000000000" ]; then
+            echo "  +$o both $a"
+        fi
+    fi
+    off=$((off + 8))
+done
+echo "=== scan done up to +$(printf '%x' $end)"

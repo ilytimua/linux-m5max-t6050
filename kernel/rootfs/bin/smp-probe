@@ -1,0 +1,18 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): CPU core and cluster power states, CPU start block.
+# Uses /sys/kernel/debug/j714c/mmio (kernel tool, PMGR ranges only).
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M (kernel without j714c-mmio?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+
+echo "--- core power states (PMGR PS group 0): MCPU0_0..5, MCPU1_0..5, PCPU_0..5, MCPM0, MCPM1, PCPM"
+echo "    (8-byte stride; low nibble = target, bits 4-7 = actual, 0xf = on)"
+rd 0x280600000 42
+echo "--- cluster power block (RegGroup 2 = PMGR reg[0] + 0x20000, 4-byte stride)"
+rd 0x280620000 32
+echo "--- CPU start block (RegGroup 8 = PMGR reg[0] + 0x88000)"
+rd 0x280688000 16
+echo "--- ACC fabric power states FAB0_ACC_0/1, FAB2_ACC, FAB1_ACC (+0x148..0x160)"
+rd 0x280600148 8

@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only GPU UAT / handoff / SAPT carveout inspector for t6050 (M5 Max).
+
+Reads iBoot's pre-populated GPU carveout regions via /dev/mem (O_RDONLY | O_SYNC)
+in page-sized chunks to inspect gfx-handoff, gfx-shared-l2-region, gpu-region
+(TTBAT), gfx-shared-region (UAT pagetables), and SAPT.
+"""
+import argparse
+import collections
+import ctypes
+import errno
+import os
+import sys
+
+PROT_READ = 0x1
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+REGIONS = [
+    ("gfx-handoff", 0x108FFF20000, 0x4000),
+    ("gfx-shared-l2-region", 0x108FFF24000, 0x4000),
+    ("gpu-region (UAT TTBAT)", 0x108FFFA8000, 0x4000),
+    ("gfx-shared-region (UAT pagetables)", 0x108FFF28000, 0x80000),
+    ("sapt", 0x108D2E2C000, 0x90000),
+]
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True, to_console=True, to_file=True):
+        text = f"{msg}{end}"
+        if to_console:
+            sys.stdout.write(text)
+            if flush:
+                sys.stdout.flush()
+        if to_file and self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DevMemReader:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def read_page_u64(self, page_addr):
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ, MAP_SHARED, self.fd, page_addr)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            n = self.page_size // 8
+            arr = (ctypes.c_uint64 * n).from_address(ptr)
+            return list(arr)
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+
+def format_small_entry(off, val, decode_ttbat=False):
+    if decode_ttbat:
+        slot = off // 16
+        which = "ttb0" if (off % 16) == 0 else "ttb1"
+        if val & 1:
+            pa = val & 0x3FFFFFFC000
+            asid = (val >> 48) & 0xFFFF
+            return f"  +{off:#06x} (s{slot} {which}): {val:#018x} (pa={pa:#x} asid={asid})"
+        return f"  +{off:#06x} (s{slot} {which}): {val:#018x}"
+    return f"  +{off:#06x}: {val:#018x}"
+
+
+def dump_small_region(reader, log, name, base, size, console_limit, file_limit=64, decode_ttbat=False):
+    log.write(f"=== {name} @ {base:#x} + {size:#x} ===")
+    ps = reader.page_size
+    nz = []
+    try:
+        for page_off in range(0, size, ps):
+            words = reader.read_page_u64(base + page_off)
+            for idx, val in enumerate(words):
+                if val != 0:
+                    nz.append((page_off + idx * 8, val))
+    except OSError as e:
+        log.write(f"  ERROR: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return
+
+    log.write(f"  nz_u64: {len(nz)} / {size // 8}")
+    max_limit = max(console_limit, file_limit)
+    for i, (off, val) in enumerate(nz[:max_limit]):
+        line = format_small_entry(off, val, decode_ttbat=decode_ttbat)
+        log.write(line, to_console=(i < console_limit), to_file=(i < file_limit))
+    if len(nz) > console_limit:
+        log.write(f"  ... (+{len(nz) - console_limit} more on console)", to_console=True, to_file=False)
+    if len(nz) > file_limit:
+        log.write(f"  ... ({len(nz) - file_limit} more non-zero words)", to_console=False, to_file=True)
+
+
+def dump_pagetables(reader, log, name, base, size, console_pages=10):
+    log.write(f"=== {name} @ {base:#x} + {size:#x} ===")
+    ps = reader.page_size
+    total_pages = size // ps
+    nz_pages = 0
+    total_nz = 0
+    for pidx in range(total_pages):
+        page_off = pidx * ps
+        try:
+            words = reader.read_page_u64(base + page_off)
+        except OSError as e:
+            log.write(f"  p{pidx:02d} (+{page_off:#07x}): ERROR {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+            continue
+        nz = [(i * 8, v) for i, v in enumerate(words) if v != 0]
+        if nz:
+            nz_pages += 1
+            total_nz += len(nz)
+            to_con = nz_pages <= console_pages
+            con_sample = ", ".join(f"+{o:#x}={v:#x}" for o, v in nz[:2])
+            file_sample = ", ".join(f"+{o:#06x}={v:#018x}" for o, v in nz[:4])
+            if to_con:
+                log.write(
+                    f"  p{pidx:02d} (+{page_off:#06x}): {len(nz):4d} nz | {con_sample}",
+                    to_console=True,
+                    to_file=False,
+                )
+            log.write(
+                f"  page {pidx:2d} (+{page_off:#07x}): {len(nz):4d} nz PTEs | {file_sample}",
+                to_console=False,
+                to_file=True,
+            )
+    if nz_pages > console_pages:
+        log.write(f"  ... (+{nz_pages - console_pages} more nz pages)", to_console=True, to_file=False)
+    log.write(f"  summary: {nz_pages}/{total_pages} nz pages, {total_nz} total nz PTEs")
+
+
+def dump_sapt(reader, log, name, base, size, console_patterns=3, file_patterns=8, console_entries=4, file_entries=16):
+    log.write(f"=== {name} @ {base:#x} + {size:#x} ===")
+    ps = reader.page_size
+    total_nz = 0
+    hist = collections.Counter()
+    first_entries = []
+    max_entries = max(console_entries, file_entries)
+    for page_off in range(0, size, ps):
+        try:
+            words = reader.read_page_u64(base + page_off)
+        except OSError as e:
+            log.write(f"  +{page_off:#07x}: ERROR {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+            return
+        for idx, val in enumerate(words):
+            if val != 0:
+                total_nz += 1
+                hist[val] += 1
+                if len(first_entries) < max_entries:
+                    first_entries.append((page_off + idx * 8, val))
+
+    log.write(f"  nz_u64: {total_nz} / {size // 8} (distinct={len(hist)})")
+    max_patterns = max(console_patterns, file_patterns)
+    for i, (val, cnt) in enumerate(hist.most_common(max_patterns)):
+        log.write(
+            f"  pat {val:#018x}: cnt={cnt}",
+            to_console=(i < console_patterns),
+            to_file=(i < file_patterns),
+        )
+    for i, (off, val) in enumerate(first_entries):
+        log.write(
+            f"  +{off:#07x}: {val:#018x}",
+            to_console=(i < console_entries),
+            to_file=(i < file_entries),
+        )
+
+
+def run_probe(log):
+    try:
+        reader = DevMemReader()
+    except OSError as e:
+        log.write(f"ERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return 1
+
+    try:
+        dump_small_region(reader, log, *REGIONS[0], console_limit=8, file_limit=64)
+        dump_small_region(reader, log, *REGIONS[1], console_limit=6, file_limit=64)
+        dump_small_region(reader, log, *REGIONS[2], console_limit=10, file_limit=64, decode_ttbat=True)
+        dump_pagetables(reader, log, *REGIONS[3], console_pages=10)
+        dump_sapt(reader, log, *REGIONS[4], console_patterns=3, file_patterns=8, console_entries=4, file_entries=16)
+    finally:
+        reader.close()
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read-only GPU UAT/handoff/SAPT carveout probe for t6050 Linux")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print("This probe reads /dev/mem and must be run as root.", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

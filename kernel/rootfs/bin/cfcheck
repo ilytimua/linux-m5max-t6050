@@ -1,0 +1,44 @@
+#!/bin/sh
+# Verify apple-soc-cpufreq module, policy sysfs, and idle battery power (run as: j cfcheck)
+OUT=/root/cfcheck.log
+{
+    echo "=== 1. Module check ==="
+    modprobe apple-soc-cpufreq 2>&1 || true
+    lsmod | grep -i cpufreq || echo "no cpufreq module loaded"
+    find "/lib/modules/$(uname -r)" -name '*apple*cpufreq*' 2>/dev/null || true
+
+    echo ""
+    echo "=== 2. cpufreq policies ==="
+    found=0
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$p" ] || continue
+        found=1
+        echo "--- $(basename "$p") ---"
+        for k in affected_cpus scaling_driver scaling_governor scaling_min_freq scaling_max_freq scaling_cur_freq scaling_available_frequencies; do
+            if [ -r "$p/$k" ]; then
+                echo "  $k: $(cat "$p/$k" 2>/dev/null)"
+            fi
+        done
+    done
+    [ "$found" = 1 ] || echo "no /sys/devices/system/cpu/cpufreq/policy* entries"
+
+    echo ""
+    echo "=== 3. Idle battery power (5 x 3s) ==="
+    B=$(ls -d /sys/class/power_supply/*attery* 2>/dev/null | head -1)
+    if [ -n "$B" ]; then
+        for n in 1 2 3 4 5; do
+            sleep 3
+            i=$(cat "$B/current_now" 2>/dev/null)
+            v=$(cat "$B/voltage_now" 2>/dev/null)
+            st=$(cat "$B/status" 2>/dev/null)
+            awk -v i="$i" -v v="$v" -v st="$st" 'BEGIN{
+                if (i < 0) i = -i;
+                printf "  sample: %.2f W (status=%s current_now=%s voltage_now=%s)\n", (i * v) / 1e12, st, i, v
+            }'
+        done
+    else
+        echo "  no battery power_supply entry found"
+    fi
+} | tee "$OUT"
+sync
+echo "saved: $OUT"

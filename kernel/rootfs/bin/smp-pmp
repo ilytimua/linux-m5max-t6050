@@ -1,0 +1,20 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): is the PMP coprocessor running / waiting for the OS?
+# Only the words macOS AppleASCWrapV6 reads, one at a time (a block read from +0x40
+# hung): +0x44 CPU control (bit 4 run), +0x8000 idle status (bits 0-1),
+# +0x8110 / +0x8114 mailbox control (bit 16 full, bit 17 empty).
+# SMC (0x28c600000, running) first for comparison, then PMP0 (0x284e00000).
+# Prints the address before each read. Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+
+rd() { echo ">> $1"; echo "r $1 1" > $M && cat $M; }
+
+for base in 0x28c600000 0x284e00000; do
+    echo "=== ASC $base"
+    for off in 0x44 0x8000 0x8110 0x8114; do
+        rd $(printf '0x%x' $((base + off)))
+    done
+done
+echo "=== done"

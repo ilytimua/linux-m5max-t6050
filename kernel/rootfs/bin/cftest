@@ -1,0 +1,8 @@
+#!/bin/sh
+# Live CPU DVFS switching test (run as: j cftest)
+OUT=/root/cpufreq-test.log
+python3 /mnt/esp/j714c/cpufreq-test --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

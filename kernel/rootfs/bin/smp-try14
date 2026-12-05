@@ -1,0 +1,50 @@
+#!/bin/sh
+# SMP bring-up experiment 14. smp-try12/13: the macOS start sequence wakes cores
+# (cpu-impl +0x100 low byte 00 -> 02, like the running cpu0) but none reaches the
+# stub. Do they execute our code at the reset vector at all? Test without stores:
+# put different code at RVBAR before waking each core and compare the core state:
+#   cpu1  (cluster 0): "b ."        - busy loop
+#   cpu6  (cluster 1): "wfi; b .-4" - on M4+ WFI powers the core down
+#   cpu12 (cluster 2): "wfe; b .-4"
+# If the states differ by variant, the cores run our code. Needs the kernel with
+# j714c_smp poke/peek. Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+st() { echo "q $1 1" > $M && cut -d' ' -f2 $M; }
+ctl() { echo "$1" > $S && cat $S; }
+wr() { echo "w $1 $2" > $M && cat $M; }
+states() { echo "  $1: cpu0 $(st 0x210050100)  cpu1 $(st 0x210150100)  cpu6 $(st 0x211050100)  cpu12 $(st 0x212050100)"; }
+
+ctl stub | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+ctl "poke 4 d503201f" > /dev/null || { echo "no poke (old kernel?)"; exit 1; }
+states before
+
+echo "=== cpu1: b ."
+ctl "poke 0 14000000"
+ctl "peek 0 4"
+wr 0x280688004 0x2 > /dev/null; wr 0x280688008 0x2
+sleep 0.5
+states "loop "
+
+echo "=== cpu6: wfi; b .-4"
+ctl "poke 0 d503207f" > /dev/null; ctl "poke 4 17ffffff" > /dev/null
+ctl "peek 0 4"
+wr 0x280688004 0x40 > /dev/null; wr 0x28068800c 0x1
+sleep 0.5
+states "wfi  "
+
+echo "=== cpu12: wfe; b .-4"
+ctl "poke 0 d503205f" > /dev/null
+ctl "peek 0 4"
+wr 0x280688004 0x1000 > /dev/null; wr 0x280688010 0x1
+sleep 0.5
+states "wfe  "
+echo sev > $S
+sleep 0.5
+states "+sev "
+echo "start block $(echo 'r 0x280688000 2' > $M; cat $M)"
+echo "=== done"

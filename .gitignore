@@ -1,0 +1,13 @@
+# Machine-specific and Apple material: never commit
+/work/kc/
+/work/adt/
+/work/info/
+/work/fw/
+/work/boot-backup/
+/results/
+*.macho
+*.bin
+/kernel/build/
+*-pmp-tunables.dtsi
+__pycache__/
+.DS_Store

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only GPU / ASC / PMGR probe to run directly under Linux on t6050 (M5 Max).
+
+Uses /dev/mem (O_RDONLY | O_SYNC) and single 32-bit loads via mmap + ctypes so
+that every MMIO read is a single 32-bit access without writing to hardware.
+"""
+import argparse
+import ctypes
+import errno
+import os
+import sys
+
+PROT_READ = 0x1
+MAP_SHARED = 0x1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+PMGR_DOMAINS = [
+    ("0x167 GPX", 0x2300E80000),
+    ("0x168 AFR", 0x2300E80100),
+    ("0x16a GFX", 0x2300E80110),
+]
+
+ASC_BLOCKS = [
+    ("gfx-asc (GFX)", 0x2302600000),
+    ("gfx1-asc (GFX1)", 0x2302E00000),
+]
+
+# Read-only ASC status/control registers (avoid OUTBOX0/1 which pop FIFO)
+ASC_REGS = [
+    ("CPU_CONTROL", 0x0044),
+    ("CPU_STATUS", 0x0048),
+    ("INBOX_CTRL (+0x8000?)", 0x8110),
+    ("OUTBOX_CTRL (+0x8000?)", 0x8114),
+]
+
+SGX_BASE = 0x2300000000
+# Offsets from AsahiLinux drivers/gpu/drm/asahi/regs.rs (G13/G14/t602x, unverified on G17/t6050)
+SGX_ID_REGS = [
+    ("ID_VERSION", 0xD04000),
+    ("ID_UNK08", 0xD04008),
+    ("ID_COUNTS_1", 0xD04010),
+    ("ID_COUNTS_2", 0xD04014),
+    ("ID_UNK18", 0xD04018),
+    ("ID_CLUSTERS", 0xD0401C),
+    ("CORE_MASK_0 (G13/G14G)", 0xD01500),
+    ("CORE_MASK_1 (G13/G14G)", 0xD01514),
+    ("CORE_MASKS_G14X[0]", 0xE01500),
+    ("CORE_MASKS_G14X[1]", 0xE01504),
+    ("CORE_MASKS_G14X[2]", 0xE01508),
+]
+
+
+class Tee:
+    def __init__(self, out_file):
+        self.out = out_file
+
+    def write(self, msg="", end="\n", flush=True):
+        text = f"{msg}{end}"
+        sys.stdout.write(text)
+        if flush:
+            sys.stdout.flush()
+        if self.out is not None:
+            self.out.write(text)
+            if flush:
+                self.out.flush()
+                try:
+                    os.fsync(self.out.fileno())
+                except OSError:
+                    pass
+
+
+class DevMemReader:
+    def __init__(self):
+        self.fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+        ]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.munmap.restype = ctypes.c_int
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def read32(self, addr):
+        page_base = addr & ~(self.page_size - 1)
+        page_off = addr - page_base
+        if page_off + 4 > self.page_size:
+            raise ValueError(f"unaligned 32-bit read across page boundary: {addr:#x}")
+        ctypes.set_errno(0)
+        ptr = self.libc.mmap(None, self.page_size, PROT_READ, MAP_SHARED, self.fd, page_base)
+        if ptr is None or ptr == MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        try:
+            return ctypes.c_uint32.from_address(ptr + page_off).value
+        finally:
+            self.libc.munmap(ptr, self.page_size)
+
+
+def decode_pstate(val):
+    desired = val & 0xF
+    actual = (val >> 4) & 0xF
+    was_pwrgated = (val >> 8) & 1
+    was_clkgated = (val >> 9) & 1
+    dev_disable = (val >> 10) & 1
+    parent_missing = (val >> 11) & 1
+    auto_state = (val >> 24) & 0xF
+    auto_enable = (val >> 28) & 1
+    reset = (val >> 31) & 1
+    return {
+        "desired": desired,
+        "actual": actual,
+        "was_pwrgated": was_pwrgated,
+        "was_clkgated": was_clkgated,
+        "dev_disable": dev_disable,
+        "parent_missing": parent_missing,
+        "auto_state": auto_state,
+        "auto_enable": auto_enable,
+        "reset": reset,
+    }
+
+
+def decode_asc_reg(name, val):
+    if name == "CPU_CONTROL":
+        return f"RUN={(val >> 4) & 1}"
+    if name == "CPU_STATUS":
+        return (
+            f"RUNNING={val & 1} STOPPED={(val >> 1) & 1} "
+            f"IDLE={(val >> 5) & 1}"
+        )
+    if "CTRL" in name:
+        return (
+            f"EN={val & 1} WPTR={(val >> 8) & 0xF} RPTR={(val >> 12) & 0xF} "
+            f"FULL={(val >> 16) & 1} EMPTY={(val >> 17) & 1} "
+            f"OVF={(val >> 18) & 1} FIFOCNT={(val >> 20) & 0xF}"
+        )
+    return ""
+
+
+def probe_read32(reader, log, name, addr):
+    log.write(f"  {name:24s} @ {addr:#012x}: ", end="", flush=True)
+    try:
+        val = reader.read32(addr)
+        return val, None
+    except OSError as e:
+        return None, f"{errno.errorcode.get(e.errno, e.errno)} ({e.strerror})"
+    except Exception as e:
+        return None, str(e)
+
+
+def run_probe(args, log):
+    try:
+        reader = DevMemReader()
+    except OSError as e:
+        log.write(f"ERROR opening /dev/mem: {errno.errorcode.get(e.errno, e.errno)} ({e.strerror})")
+        return 1
+
+    try:
+        log.write("=== 1. PMGR group 3 GPU domains (read-only) ===")
+        log.write("  Virtual DT IDs 0x266 (GFX_ASC), 0x268 (GFX_SGX), 0x291 (GFX_ASC1) -> 0x16a GFX")
+        log.write("  Virtual DT ID  0x267 (GFX_BUSY) has no PS register and no parents")
+        all_on = True
+        for name, addr in PMGR_DOMAINS:
+            val, err = probe_read32(reader, log, name, addr)
+            if err is not None:
+                log.write(f"ERROR: {err}")
+                all_on = False
+                continue
+            ps = decode_pstate(val)
+            on = ps["actual"] != 0 and ps["reset"] == 0 and ps["dev_disable"] == 0
+            if not on:
+                all_on = False
+            log.write(
+                f"{val:#010x} (desired={ps['desired']:#x} actual={ps['actual']:#x} "
+                f"reset={ps['reset']} dis={ps['dev_disable']} parent_miss={ps['parent_missing']} "
+                f"pwrgated={ps['was_pwrgated']} clkgated={ps['was_clkgated']} "
+                f"auto_en={ps['auto_enable']} auto_st={ps['auto_state']:#x}) -> {'ON' if on else 'OFF'}"
+            )
+
+        log.write("\n=== 2. GFX ASC / GFX1 ASC status registers (32-bit read-only) ===")
+        if not all_on and not args.force:
+            log.write("  SKIPPED: PMGR domains (0x167/0x168/0x16a) are not all ON (pass --force to attempt anyway)")
+        else:
+            if not all_on and args.force:
+                log.write("  WARNING: --force passed while PMGR domains are OFF; bus may hang on unpowered MMIO!")
+            for blk_name, base in ASC_BLOCKS:
+                log.write(f"\n[{blk_name} @ {base:#x}]")
+                for rname, off in ASC_REGS:
+                    val, err = probe_read32(reader, log, rname, base + off)
+                    if err is not None:
+                        log.write(f"ERROR: {err}")
+                    else:
+                        extra = decode_asc_reg(rname, val)
+                        log.write(f"{val:#010x}" + (f" ({extra})" if extra else ""))
+
+        log.write("\n=== 3. SGX ID registers (G13/G14/t602x offsets, unverified on G17/t6050) ===")
+        if args.skip_sgx:
+            log.write("  SKIPPED (--skip-sgx)")
+        elif not all_on and not args.force:
+            log.write("  SKIPPED: PMGR domains (0x167/0x168/0x16a) are not all ON (pass --force to attempt anyway)")
+        else:
+            if not all_on and args.force:
+                log.write("  WARNING: --force passed while PMGR domains are OFF; bus may hang on unpowered MMIO!")
+            for rname, off in SGX_ID_REGS:
+                val, err = probe_read32(reader, log, rname, SGX_BASE + off)
+                if err is not None:
+                    log.write(f"ERROR: {err}")
+                else:
+                    log.write(f"{val:#010x}")
+    finally:
+        reader.close()
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read-only GPU/ASC/PMGR probe for t6050 Linux")
+    parser.add_argument("--force", action="store_true", help="Read ASC/SGX even if PMGR domains look OFF (risk of bus hang)")
+    parser.add_argument("--skip-sgx", action="store_true", help="Skip reading SGX ID registers")
+    parser.add_argument("--out", help="Also write output to this file")
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print("This probe reads /dev/mem and must be run as root.", file=sys.stderr)
+        print("Try: sudo /mnt/esp/j714c/gpu-probe", file=sys.stderr)
+        return 1
+
+    out_f = None
+    try:
+        if args.out:
+            out_f = open(args.out, "w", encoding="utf-8")
+        log = Tee(out_f)
+        return run_probe(args, log)
+    finally:
+        if out_f is not None:
+            out_f.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

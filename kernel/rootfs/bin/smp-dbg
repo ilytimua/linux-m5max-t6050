@@ -1,0 +1,21 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): external debug view of a running and two waiting
+# cores (ADT coresight-reg, 0x21c k10000). XNU unlocks this block (0xc5acce55 at
+# +0xfb0) for each core it starts. Standard ARM external debug offsets:
+#   +0xd00 MIDR, +0x310 EDPRCR, +0x314 EDPRSR (bit0 powered up, bit2 in reset,
+#   bit3 sticky reset, bit6 OS lock), +0xfb4 lock status, +0xfb8 authstatus, +0xfbc devarch
+# Prints the address before each read: if the Mac hangs, the last line tells where.
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+
+rd() { echo ">> $1 x$2"; echo "r $1 $2" > $M && cat $M; }
+
+for cs in 0x210010000 0x210110000 0x212210000; do
+    echo "=== core debug block $cs (cpu0 / cpu1 / cpu14)"
+    rd $(printf '0x%x' $((cs + 0xd00))) 1
+    rd $(printf '0x%x' $((cs + 0x310))) 4
+    rd $(printf '0x%x' $((cs + 0xfb0))) 4
+    rd $(printf '0x%x' $((cs + 0x30000))) 8
+done
+echo "=== done"

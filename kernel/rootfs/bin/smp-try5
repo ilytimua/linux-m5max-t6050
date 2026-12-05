@@ -1,0 +1,40 @@
+#!/bin/sh
+# SMP bring-up experiment 5: the cluster power request of macOS ApplePMGR::enableCluster
+# (RegGroup 2 = 0x280620000 + 4 * physical cluster id, low nibble = 0xf), then the
+# core start (+0x4 = 1 << linear core, +0x8 + 4 * die-cluster-id = 1 << cluster-core-id).
+# Physical ids from ADT pmgr acc-clusters: MCPU0 0x16, MCPU1 0x17, PCPU 0x05.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+rd1() { echo "r $1 1" > $M && cut -d' ' -f2 $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+echo "--- cluster block 0x280620000 (64 words)"
+rd 0x280620000 64
+
+echo "=== N: PCPU cluster request (+0x14), then start core 16 (PCPU core 4)"
+v=$(rd1 0x280620014)
+wr 0x280620014 $(printf '0x%x' $(( (0x$v & ~0xf) | 0xf )))
+sleep 0.2
+rd 0x280620014 1
+wr 0x280688004 0x10000
+wr 0x280688010 0x10
+show
+
+echo "=== O: + core PS target on (PCPU_5 = 0x280600088), start core 17"
+rd 0x280600088 1
+v=$(rd1 0x280600088)
+wr 0x280600088 $(printf '0x%x' $(( (0x$v & ~0xf) | 0xf )))
+sleep 0.2
+rd 0x280600088 1
+wr 0x280688004 0x20000
+wr 0x280688010 0x20
+show
+echo "=== done"

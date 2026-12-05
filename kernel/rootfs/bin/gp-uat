@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read-only GPU UAT / handoff / SAPT carveout inspector (run as: j gp-uat)
+OUT=/root/gpu-uat-probe.log
+python3 /mnt/esp/j714c/gpu-uat-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

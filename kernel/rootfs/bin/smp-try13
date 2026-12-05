@@ -1,0 +1,58 @@
+#!/bin/sh
+# SMP bring-up experiment 13. smp-try12 showed that the macOS start sequence does
+# wake cpu1: its state register (cpu-impl +0x100) went 118040000000d800 ->
+# 118080caef20d102, close to the running cpu0 (0080802aef201102), but the core never
+# reached the stub. Now: snapshot cpu-impl +0x00..+0x88, +0x100, +0x108 of cpu1 / cpu6 /
+# cpu12 before and after the start and print what changed; check the stub after a
+# delay and after SEV. Full dumps: /root/try13.txt.
+# Only single 64-bit reads: the first version hung on a 32-bit block read of cpu1
+# cpu-impl (64-bit reads of +0x0/+0x100 worked). The address is shown before each read.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+OUT=/root/try13.txt
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+: > $OUT
+
+st() { echo "q $1 1" > $M && cut -d' ' -f2 $M; }
+wr() { echo "w $1 $2" > $M && cat $M; }
+show() { echo show > $S && cat $S | tail -n +2; }
+# snap TAG BASE: one "offset value" per line, 64-bit reads one at a time
+snap() {
+    : > /root/$1
+    for off in 0x0 0x8 0x10 0x18 0x20 0x28 0x30 0x38 0x40 0x48 0x50 0x58 0x60 0x68 0x70 0x78 0x80 0x88 \
+               0x100 0x108; do
+        a=$(printf '0x%x' $(($2 + off)))
+        printf '>> %s %s     \r' $1 $a
+        echo "$off $(st $a)" >> /root/$1
+    done
+    printf '>> %s done                 \n' $1
+    sed "s/^/$1 /" /root/$1 >> $OUT; sync
+}
+diffsnap() { echo "--- $3: changed after start"; paste -d' ' /root/$1 /root/$2 | awk '$2 != $4 { print "  +" $1, $2, "->", $4 }'; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+echo "start block $(echo 'r 0x280688000 2' > $M; cat $M)"
+snap c1a 0x210150000
+snap c6a 0x211050000
+snap c12a 0x212050000
+
+echo "=== start cpu1, cpu6, cpu12 (macOS sequence)"
+wr 0x280688004 0x2;    wr 0x280688008 0x2
+wr 0x280688004 0x40;   wr 0x28068800c 0x1
+wr 0x280688004 0x1000; wr 0x280688010 0x1
+sleep 1
+snap c1b 0x210150000
+snap c6b 0x211050000
+snap c12b 0x212050000
+diffsnap c1a c1b cpu1
+diffsnap c6a c6b cpu6
+diffsnap c12a c12b cpu12
+show
+echo sev > $S
+sleep 1
+echo "after SEV:"; show
+echo "cpu1 +100 now $(st 0x210150100)"
+echo "=== done (full dumps: $OUT)"

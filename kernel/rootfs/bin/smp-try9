@@ -1,0 +1,40 @@
+#!/bin/sh
+# SMP bring-up experiment 9: with a stage 2 m1n1 that leaves the secondary cores alone
+# (local m1n1-t6050 change), the PMGR start block should still hold iBoot's mask
+# (+0x4 = 0x3fffe). Start fresh cores with the macOS sequence:
+#   +0x4 = 1 << linear core, then +0x8 + 4 * cluster = 1 << core in cluster.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+echo "--- start block (expect +0x4 = 0003fffe if m1n1 left the cores alone)"
+rd 0x280688000 4
+
+echo "=== Y: cpu1 (cluster 0 core 1)"
+wr 0x280688004 0x2
+wr 0x280688008 0x2
+show
+rd 0x210150018 1
+
+echo "=== Z: cpu6 (cluster 1 core 0)"
+wr 0x280688004 0x40
+wr 0x28068800c 0x1
+show
+rd 0x211050018 1
+
+echo "=== Z2: cpu14 (cluster 2 core 2)"
+wr 0x280688004 0x4000
+wr 0x280688010 0x4
+show
+rd 0x212250018 1
+rd 0x280688000 4
+echo "=== done"

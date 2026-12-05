@@ -1,0 +1,8 @@
+#!/bin/sh
+# Two-cycle RTKit endpoint + clean shutdown + PMGR reset probe for gfx-asc & gfx1-asc (run as: j gp-rst)
+OUT=/root/gpu-rst-probe.log
+python3 /mnt/esp/j714c/gpu-rtkit-probe --start-eps --clean-stop --pmgr-reset --twice --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

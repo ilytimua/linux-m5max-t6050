@@ -1,0 +1,46 @@
+#!/bin/sh
+# One-time setup of the root shell on the j714c Linux for faster SMP experiments:
+# on every login the ESP is mounted read-only at /mnt/esp, and short commands are
+# defined (see "jhelp"). Writes /etc/profile.d/j714c.sh (read by every login shell;
+# re-running replaces it). Run once: sh /mnt/esp/j714c/setup-shell ; then "reboot" (a
+# clean reboot, so the file surely reaches the disk - writes just before a hang are lost).
+RC=/etc/profile.d/j714c.sh
+cat > $RC <<'EOF'
+# j714c bring-up shortcuts (written by /mnt/esp/j714c/setup-shell)
+# ESP with the experiment scripts (read-only).
+# Replace YOUR-ESP-PARTUUID with the PARTUUID of your ESP (blkid / diskutil info).
+if ! mountpoint -q /mnt/esp; then
+    mkdir -p /mnt/esp && mount -o ro /dev/disk/by-partuuid/YOUR-ESP-PARTUUID /mnt/esp 2>/dev/null
+fi
+[ -e /sys/kernel/debug/j714c ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+# j NAME [ARGS]   run /mnt/esp/j714c/NAME (e.g. j smp-wakeall)
+j() { n=$1; shift; sh /mnt/esp/j714c/$n "$@"; }
+# sr BASE [START] [END] [HOLES]   = smp-scanreg
+sr() { sh /mnt/esp/j714c/smp-scanreg "$@"; }
+# cpm C [START] [HOLES]   scan CPM of cluster C (0/1/2) from START (default 0) to 0x400
+cpm() { sh /mnt/esp/j714c/smp-scanreg 0x21$1e40000 ${2:-0x0} 0x400 ${3:-}; }
+# acc C [START] [HOLES]   scan ACC of cluster C from START to 0x400
+acc() { sh /mnt/esp/j714c/smp-scanreg 0x21$1f00000 ${2:-0x0} 0x400 ${3:-}; }
+# rq ADDR   read one 64-bit word;  r32 ADDR [N]   read 32-bit words
+rq() { echo "q $1 1" > /sys/kernel/debug/j714c/mmio && cat /sys/kernel/debug/j714c/mmio; }
+r32() { echo "r $1 ${2:-1}" > /sys/kernel/debug/j714c/mmio && cat /sys/kernel/debug/j714c/mmio; }
+# esprw / espro   remount the ESP to copy a new script onto it, and back
+esprw() { mount -o remount,rw /mnt/esp; }
+espro() { sync; mount -o remount,ro /mnt/esp; }
+# pr / cf / gp   run cpufreq-probe + gpu-probe (or individually) and save logs to ESP
+pr() { sh /mnt/esp/j714c/pr "$@"; }
+cf() { sh /mnt/esp/j714c/cf "$@"; }
+gp() { sh /mnt/esp/j714c/gp "$@"; }
+jhelp() {
+    echo "j NAME [ARGS]         run /mnt/esp/j714c/NAME   (ls /mnt/esp/j714c)"
+    echo "pr / cf / gp          run both probes / cpufreq-probe / gpu-probe -> ESP logs"
+    echo "cpm C [START] [HOLES] scan CPM of cluster C, e.g. cpm 0 0x70 68"
+    echo "acc C [START] [HOLES] scan ACC of cluster C, e.g. acc 0"
+    echo "sr BASE [START] [END] [HOLES]   any block (smp-scanreg)"
+    echo "rq ADDR / r32 ADDR [N]          read 64-bit / 32-bit"
+    echo "esprw / espro                   ESP writable / read-only again"
+}
+echo "j714c: ESP at /mnt/esp, type jhelp for the short commands"
+EOF
+sync
+echo "done: $RC updated. Now run: reboot   (clean reboot so the change is saved)"

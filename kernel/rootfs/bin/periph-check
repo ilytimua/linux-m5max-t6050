@@ -1,0 +1,37 @@
+#!/bin/sh
+# Trackpad + keyboard backlight check (t6050).
+# 1) installs the trackpad firmware from the ESP into /lib/firmware (once)
+# 2) shows SMC GPIO, dockchannel-hid and LED state
+# 3) optional: "periph-check tp" reads the trackpad for 10 s, "periph-check kbd N" sets backlight 0..255
+FW=/lib/firmware/apple/tpmtfw-j714c.bin
+SRC=/mnt/esp/j714c/fw/tpmtfw-j714c.bin
+# Replace YOUR-ESP-PARTUUID below with the PARTUUID of your ESP (blkid / diskutil info).
+if [ ! -s "$FW" ]; then
+    [ -s "$SRC" ] || mount -o ro /dev/disk/by-partuuid/YOUR-ESP-PARTUUID /mnt/esp 2>/dev/null
+    mkdir -p /lib/firmware/apple && cp "$SRC" "$FW" && echo "installed $FW"
+fi
+ls -la "$FW"
+case "$1" in
+tp)
+    ev=$(grep -l -iE "multi-touch|trackpad" /sys/class/input/event*/device/name 2>/dev/null | head -1)
+    [ -n "$ev" ] || { echo "no trackpad input device"; grep -H . /sys/class/input/event*/device/name; ls /sys/bus/hid/devices/; dmesg | grep -iE "magicmouse|multi-touch|dchid|firmware" | tail -15; exit 1; }
+    dev=/dev/input/$(basename $(dirname $(dirname "$ev")))
+    echo "--- reading $dev for 10 s, move a finger on the trackpad"
+    timeout 10 od -An -tx1 -w24 "$dev" | head -20
+    dmesg | grep -iE "dockchannel|dchid|multi-touch|firmware" | tail -15
+    exit ;;
+kbd)
+    for l in /sys/class/leds/*kbd_backlight*; do echo "${2:-128}" > "$l/brightness"; echo "$l = $(cat $l/brightness)/$(cat $l/max_brightness)"; done
+    exit ;;
+esac
+echo "--- kernel log: SMC GPIO, PWM, dockchannel HID"
+dmesg | grep -iE "macsmc-gpio|smc.*gpio|First GPIO|pwm|leds|dockchannel|dchid|multi-touch|tpmtfw|afe|stm" | tail -30
+echo "--- GPIO chips"
+for c in /sys/class/gpio/gpiochip*; do [ -e "$c" ] && echo "$(basename $c): $(cat $c/label) ngpio=$(cat $c/ngpio)"; done
+[ -r /sys/kernel/debug/gpio ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+grep -A3 -i "macsmc" /sys/kernel/debug/gpio 2>/dev/null | head -20
+echo "--- input devices"
+grep -H . /sys/class/input/event*/device/name
+echo "--- LEDs"
+ls /sys/class/leds/
+echo "next: periph-check tp   (trackpad)   |   periph-check kbd 200   (backlight)"

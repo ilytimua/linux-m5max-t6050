@@ -1,0 +1,9 @@
+#!/bin/sh
+# Short wrapper for cpufreq-probe (run as: j cf)
+# Logs go to /root/ (NVMe write window blocks writes to ESP outside J714CLNX).
+OUT=/root/cpufreq-probe.log
+python3 /mnt/esp/j714c/cpufreq-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

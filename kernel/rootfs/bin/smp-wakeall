@@ -1,0 +1,42 @@
+#!/bin/sh
+# SMP bring-up probe: wake all 17 secondary cores with the macOS start sequence, then
+# read the cpu-impl registers known to be safe on a woken core (64-bit, holes skipped)
+# for every core and print where each differs from the running cpu0. smp-scan64 found
+# a woken cpu1 identical to cpu0 in +0x90..+0x118 except the state register +0x100.
+# Core N: cluster N/6, core N%6, cpu-impl 0x210050000 + cluster<<24 + core<<20.
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+
+st() { echo "q $1 1" > $M && cut -d' ' -f2 $M; }
+OFFS="0x0 0x8 0x10 0x18 0x20 0x28 0x30 0x38 0x40 0x48 0x50 0x58 0x60 0x68 0x70 0x78 0x80 0x88
+      0x90 0xa0 0xa8 0xb0 0xb8 0xc0 0xc8 0xd0 0xd8 0xe0 0xe8 0xf0 0xf8 0x100 0x108 0x110 0x118"
+base() { printf "0x%x" $((0x210050000 + (($1 / 6) << 24) + (($1 % 6) << 20))); }
+
+echo "start mask before: $(echo 'r 0x280688004 1' > $M; cut -d' ' -f2 $M)"
+n=1
+while [ $n -le 17 ]; do
+    echo "w 0x280688004 $(printf '0x%x' $((1 << n)))" > $M
+    echo "w $(printf '0x%x' $((0x280688008 + 4 * ((n / 6))))) $(printf '0x%x' $((1 << ((n % 6)))))" > $M
+    n=$((n + 1))
+done
+sleep 0.5
+echo "start mask after:  $(echo 'r 0x280688004 1' > $M; cut -d' ' -f2 $M)"
+
+for o in $OFFS; do eval "c0_$((o))=$(st $(printf '0x%x' $((0x210050000 + o))))"; done
+n=1
+while [ $n -le 17 ]; do
+    b=$(base $n)
+    printf '>> cpu%d   \r' $n
+    d=""
+    for o in $OFFS; do
+        v=$(st $(printf '0x%x' $((b + o))))
+        eval "r=\$c0_$((o))"
+        [ "$v" != "$r" ] && d="$d +$(printf '%x' $o)=$v"
+    done
+    echo "cpu$n:$d"
+    n=$((n + 1))
+done
+echo "(cpu0 reference: +100=$c0_256 +18=$c0_24)"
+echo "=== done"

@@ -1,0 +1,42 @@
+#!/bin/sh
+# SMP bring-up experiment 17. Hypothesis (SPTM disassembly + omarchy-m5): on M5 a
+# secondary core may only execute inside the CTRR_C / CTXR windows iBoot sets up; in
+# the raw boot path iBoot puts a WFI sled there, and RVBAR (the stage 1 m1n1 base)
+# lies outside, so a woken core cannot fetch its first instruction. In macOS RVBAR
+# points into SPTM code, which is inside the protected windows.
+# Here: read the CTRR_C window of the boot core (CTRR_C_LWR/UPR_EL1), dump it, fill it
+# with a NOP slide that ends in the MMIO marker (clears bit 17 of the start mask
+# 0x280688004), then wake cpu1 and cpu6. If bit 17 goes away, a core ran code in the
+# window. Needs the kernel with j714c_smp/sysreg and "fill". Run directly on the console.
+S=/sys/kernel/debug/j714c_smp
+M=/sys/kernel/debug/j714c/mmio
+[ -e $S/ctl ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S/sysreg ] && [ -e $M ] || { echo "no $S/sysreg or $M (old kernel?)"; exit 1; }
+dmesg -n 1 2>/dev/null
+
+reg() { (echo $1 > $S/sysreg) 2>/dev/null; awk '{print $NF}' $S/sysreg; }	# value of entry N
+ctl() { echo "$1" > $S/ctl && cat $S/ctl; }
+mask() { echo "r 0x280688004 1" > $M && cut -d' ' -f2 $M; }
+
+lwr=$(reg 5); upr=$(reg 6)
+echo "CTRR_C_LWR_EL1 $lwr  CTRR_C_UPR_EL1 $upr  RVBAR(cpu-impl) $(echo 'q 0x210050000 1' > $M; cut -d' ' -f2 $M)"
+case "$lwr$upr" in *TRAPPED*|"") echo "cannot read the window, stop"; exit 1 ;; esac
+lo=$((0x$lwr)); hi=$(( (0x$upr + 0xfff) & ~0xfff ))
+len=$((hi - lo))
+[ $len -gt 0 ] && [ $len -le $((0x100000)) ] || { echo "odd window size $len, stop"; exit 1; }
+echo "window $(printf '0x%x..0x%x' $lo $hi) ($len bytes); before:"
+ctl "rphys $(printf '%x' $lo) 8"
+ctl "fill $(printf '%x' $lo) $(printf '%x' $len)" || { echo "fill refused (outside the reserved range?)"; exit 1; }
+ctl "rphys $(printf '%x' $((hi - 32))) 8"
+echo "mask before: $(mask)"
+
+echo "=== wake cpu1"
+echo "w 0x280688004 0x2" > $M; echo "w 0x280688008 0x2" > $M
+sleep 0.5
+echo "mask: $(mask)  cpu1 state $(echo 'q 0x210150100 1' > $M; cut -d' ' -f2 $M)"
+echo "=== wake cpu6"
+echo "w 0x280688004 0x40" > $M; echo "w 0x28068800c 0x1" > $M
+sleep 0.5
+echo "mask: $(mask)  cpu6 state $(echo 'q 0x211050100 1' > $M; cut -d' ' -f2 $M)"
+echo "(bit 0x20000 gone from the mask -> a core ran code in the window)"
+echo "=== done"

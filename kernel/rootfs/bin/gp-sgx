@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read SGX ID registers while GPU is powered on (run as: j gp-sgx)
+OUT=/root/gpu-sgx-probe.log
+python3 /mnt/esp/j714c/gpu-power-probe --sgx --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

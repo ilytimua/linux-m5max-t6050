@@ -1,0 +1,49 @@
+#!/bin/sh
+# Write test on the Linux partition (J714CLNX) only: writes random data of
+# growing size past the 8 GiB system image, reads it back, and stops at the
+# first ANS firmware crash with the crash report.
+dev="$(findfs UUID=6a714c00-5e0d-4f5a-9d1c-000000000001)" || { echo "Linux partition not found"; exit 1; }
+echo "partition $dev, start sector $(cat /sys/class/block/${dev#/dev/}/start) (expected 3847153664)"
+
+report() {
+    dmesg | grep -E "RTKit: (Message|Version|Crash time|Exception)|  (== |PC |ESR|FAR)|crashed|blocked|nvme0: " |
+        grep -v -e "id=20202020" -e "id=6675420a" | head -30
+}
+
+[ "$(dmesg | grep -c crashed)" -eq 0 ] || { echo "the ANS has already crashed:"; report; exit 1; }
+
+block=5000000
+for kb in 4 8 12 16 32 64 256 1024; do
+    n=$((kb / 4))
+    dd if=/dev/urandom of=/tmp/w bs=4096 count=$n 2>/dev/null
+    want="$(md5sum </tmp/w)"
+    dd if=/tmp/w of="$dev" bs=4096 seek=$block conv=fsync 2>/tmp/err || cat /tmp/err
+    echo 3 > /proc/sys/vm/drop_caches
+    got="$(dd if="$dev" bs=4096 skip=$block count=$n 2>/dev/null | md5sum)"
+    crashes="$(dmesg | grep -c crashed)"
+    [ "$want" = "$got" ] && result=ok || result=MISMATCH
+    echo "write $kb KiB at block $block: $result, crashes $crashes"
+    if [ "$crashes" -gt 0 ]; then
+        report
+        exit 1
+    fi
+    block=$((block + n))
+done
+
+# many commands: the I/O completion queue (64 entries) wraps several times
+echo "100 x 16 KiB write + read back..."
+bad=0
+for i in $(seq 1 100); do
+    dd if=/dev/urandom of=/tmp/w bs=4096 count=4 2>/dev/null
+    want="$(md5sum </tmp/w)"
+    dd if=/tmp/w of="$dev" bs=4096 seek=$block conv=fsync 2>/dev/null
+    echo 3 > /proc/sys/vm/drop_caches
+    [ "$(dd if="$dev" bs=4096 skip=$block count=4 2>/dev/null | md5sum)" = "$want" ] || bad=$((bad + 1))
+    if [ "$(dmesg | grep -c crashed)" -gt 0 ]; then
+        echo "crash after $i rounds"
+        report
+        exit 1
+    fi
+done
+echo "100 rounds: $bad mismatches"
+[ "$bad" -eq 0 ] && echo "all writes ok"

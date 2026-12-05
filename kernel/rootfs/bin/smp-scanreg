@@ -1,0 +1,35 @@
+#!/bin/sh
+# SMP bring-up probe (read-only): 64-bit scan of any register block, one word at a
+# time, printing every non-zero word. For the cluster blocks of cluster 0, where cpu0
+# runs and cpu1..5 wake but do not reach RVBAR: look for per-core masks.
+#   sh smp-scanreg BASE [START] [END] [HOLES]
+#     BASE    e.g. 0x210e40000 (CPM, cluster 0) or 0x210f00000 (ACC, cluster 0)
+#     START, END  hex offsets, default 0x0 .. 0x400
+#     HOLES   offsets to skip, hex without 0x: "48,1a0"
+# A read of a hole hangs the Mac; after a reboot run again from the hung offset + 8
+# with that offset added to HOLES. ACC hung before only with 32-bit reads.
+# Must be inside the j714c/mmio allow list (0x210000000..0x213000000 covers both).
+# Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+[ -e $M ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $M ] || { echo "no $M"; exit 1; }
+[ -n "$1" ] || { echo "usage: smp-scanreg BASE [START] [END] [HOLES]"; exit 1; }
+
+st() { echo "q $1 1" > $M 2>/dev/null && cut -d' ' -f2 $M; }
+base=$(($1))
+# refused by the allow list (e.g. a mistyped BASE): stop instead of failing every word
+st $(printf '0x%x' $base) > /dev/null || {
+    echo "read of $(printf '0x%x' $base) refused: BASE outside the allowed ranges (typo?)"; exit 1; }
+off=$((${2:-0x0}))
+end=$((${3:-0x400}))
+HOLES=" $(echo "${4:-}" | tr ',' ' ') "
+echo "scan $(printf '0x%x' $base) +$(printf '%x' $off)..+$(printf '%x' $end), skip:$HOLES"
+while [ $off -lt $end ]; do
+    o=$(printf '%x' $off)
+    case "$HOLES" in *" $o "*) off=$((off + 8)); continue ;; esac
+    printf '>> +%s   \r' $o
+    v=$(st $(printf '0x%x' $((base + off))))
+    [ "$v" != "0000000000000000" ] && echo "  +$o $v"
+    off=$((off + 8))
+done
+echo "=== scan done up to +$(printf '%x' $end)"

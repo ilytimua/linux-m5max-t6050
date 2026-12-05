@@ -1,0 +1,8 @@
+#!/bin/sh
+# Minimal G17 UAT + dual-ASC ep 0x20 InitData probe (run as: j gp-init)
+OUT=/root/gpu-init-probe.log
+python3 /mnt/esp/j714c/gpu-init-probe --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

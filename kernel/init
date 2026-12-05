@@ -1,0 +1,46 @@
+#!/bin/sh
+# j714c bring-up: set up the basics, boot the Linux system on the J714CLNX
+# partition if it is there, else hand PID 1 to busybox init (/etc/inittab).
+/bin/busybox --install -s /bin
+mkdir -p /proc /sys /dev /tmp /root
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+hostname -F /etc/hostname 2>/dev/null
+
+# filled in by make_initramfs.sh: root file system UUID (make_rootfs.sh) and
+# the first 512-byte sector of the partition the NVMe driver lets us write
+ROOT_UUID=@ROOT_UUID@
+ROOT_START=@ROOT_START@
+
+try_root() {
+	[ "$ROOT_START" -gt 0 ] 2>/dev/null || return 1
+	dev=
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		dev="$(findfs UUID=$ROOT_UUID 2>/dev/null)" && break
+		sleep 1
+	done
+	[ -n "$dev" ] || { echo "j714c: no Linux system found"; return 1; }
+	start="$(cat /sys/class/block/${dev#/dev/}/start 2>/dev/null)"
+	if [ "$start" != "$ROOT_START" ]; then
+		echo "j714c: $dev starts at sector $start, the write window at $ROOT_START: not booting it"
+		return 1
+	fi
+	echo "j714c: Linux system on $dev. Press any key within 5 s for the rescue shell."
+	if read -t 5 -n 1 key </dev/console; then
+		return 1
+	fi
+	mkdir -p /newroot
+	mount -t ext4 -o rw,noatime "$dev" /newroot || return 1
+	if [ ! -e /newroot/sbin/init ]; then
+		umount /newroot
+		return 1
+	fi
+	mount --move /dev /newroot/dev
+	mount --move /sys /newroot/sys
+	mount --move /proc /newroot/proc
+	exec switch_root /newroot /sbin/init
+}
+
+try_root
+exec /bin/init

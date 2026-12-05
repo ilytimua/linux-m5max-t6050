@@ -1,0 +1,8 @@
+#!/bin/sh
+# G17 UAT + dual-ASC InitData probe with real sgx ID/core-mask MMIO (run as: j gp-mmio)
+OUT=/root/gpu-init-mmio.log
+python3 /mnt/esp/j714c/gpu-init-probe --real-mmio --out "$OUT" "$@"
+rc=$?
+sync
+echo "saved: $OUT"
+exit "$rc"

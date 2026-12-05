@@ -1,0 +1,38 @@
+#!/bin/sh
+# SMP bring-up experiment 10: right before it locks RVBAR, iBoot writes 64-bit 1 to
+# 0x21ce80000 of every cluster c (macOS never touches this register). Read it on all
+# clusters; if it is 0 on the P cluster, set it and start a core there (macOS sequence).
+# Never written on cluster 0 (Linux runs there). Run directly on the console (no pipe).
+M=/sys/kernel/debug/j714c/mmio
+S=/sys/kernel/debug/j714c_smp/ctl
+[ -e $S ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+[ -e $S ] && [ -e $M ] || { echo "no $S or $M (old kernel?)"; exit 1; }
+
+rd() { echo "r $1 $2" > $M && cat $M; }
+rq() { echo ">> read64 $1"; echo "q $1 2" > $M && cat $M; }
+wq() { echo ">> write64 $1 = $2"; echo "Q $1 $2" > $M && cat $M; }
+wr() { echo ">> write $1 = $2"; echo "w $1 $2" > $M && cat $M; }
+show() { sleep 0.3; echo show > $S && cat $S | tail -n +2; }
+
+echo stub > $S && cat $S | head -1
+grep -q "stub written" $S || { echo "stub not written, stop"; exit 1; }
+show
+rd 0x280688000 2
+rq 0x210e80000
+rq 0x211e80000
+rq 0x212e80000
+
+echo "=== AA: P cluster 0x212e80000 = 1, then start cpu14 (cluster 2 core 2)"
+wq 0x212e80000 0x1
+wr 0x280688004 0x4000
+wr 0x280688010 0x4
+show
+rd 0x212250018 1
+
+echo "=== AB: MCPU1 cluster 0x211e80000 = 1, then start cpu6 (cluster 1 core 0)"
+wq 0x211e80000 0x1
+wr 0x280688004 0x40
+wr 0x28068800c 0x1
+show
+rd 0x211050018 1
+echo "=== done"
