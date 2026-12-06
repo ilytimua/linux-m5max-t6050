@@ -41,7 +41,7 @@ bug report, everything would have been much harder.
 | SPMI Gen4 + USB-C PD, USB 2.0 (DWC3) | works |
 | Internal keyboard (MTP + dockchannel) | works; trackpad in progress |
 | PMP coprocessor | boots and runs |
-| GPU | in progress: power, dual GFX ASC (RTKit) and firmware init reached; command submission not yet working |
+| GPU | first compute command runs (64-float add, result verified) from Linux user space via a port of Gravity Linux's drm-shim firmware backend; no kernel driver, render or Vulkan yet |
 | USB 3 / Thunderbolt / DisplayPort, Wi-Fi, audio, camera | not done |
 
 Details per component: [docs/t6050/](docs/t6050/README.md) (English).
@@ -85,5 +85,5 @@ disassembled Apple code. Files that need such data are generated locally from yo
 помощью ИИ (Claude), это **не вклад в Asahi Linux** — не отправляйте отсюда ничего в Asahi и не
 пишите им об ошибках этого кода. Огромное спасибо разработчикам Asahi Linux: без их базовых
 драйверов и их баг-репорта в Apple о запуске ядер на M5 Pro/Max/Ultra всё было бы гораздо
-сложнее. Работают: загрузка без ПК, 18 ядер, cpufreq, NVMe, SMC, USB 2.0, клавиатура; GPU в
-работе. Журнал всех шагов — `work/README.md`.
+сложнее. Работают: загрузка без ПК, 18 ядер, cpufreq, NVMe, SMC, USB 2.0, клавиатура; на GPU
+выполняется первая вычислительная команда (пока из пространства пользователя, без драйвера ядра). Журнал всех шагов — `work/README.md`.
