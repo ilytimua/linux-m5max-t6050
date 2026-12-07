@@ -1,6 +1,13 @@
 # GPU (G17, `gpu,t6050`)
 
-Status (2026-12-07): compute runs through our own kernel driver `agx_g17x` (see [Kernel driver](#kernel-driver-agx_g17x-2026-12-07) at the end). There is no render, Mesa or Vulkan yet. The hardware inventory below comes from the ADT and kext metadata; `kernel/t6050_gpu_probe.py` is the first read-only MMIO check.
+Status (2026-12-07): compute runs through our own kernel driver `agx_g17x` (see [Kernel driver](#kernel-driver-agx_g17x-2026-12-07) at the end). There is no render, Mesa or Vulkan yet.
+
+Related documents:
+- [`gpu-compute-spec.md`](gpu-compute-spec.md): the G17X compute submission protocol;
+- [`gpu-t6050-profile.md`](gpu-t6050-profile.md): T6050 against Gravity's backend, InitData, and the run-by-run log;
+- [`gpu-extract.md`](gpu-extract.md): how to extract the machine data from your own macOS.
+
+The hardware inventory below comes from the ADT and kext metadata; `kernel/t6050_gpu_probe.py` is the first read-only MMIO check.
 
 ## Blocks
 
@@ -211,6 +218,371 @@ The firmware therefore iterates over many sub-blocks with its own strides. The w
 
 **v48.** The AGX snapshots add the Fender registers `+0xd06030`, `+0xe01000`, `+0xe01010` and `+0xe01014` (u32). Before the tag-14 doorbell the probe sets `sgx+0xd06030` bit 2 like the driver and keeps it set. `--no-fender-hold` gives v47 behaviour.
 
+**v48 result.** Holding the gating bit changed nothing:
+- `sgx+0xd06030` already reads `0x6` at power-on, which is its reset value, so the hold wrote `0x6 -> 0x6`.
+- The GPC performance state `+0xe01000` (and `+0xe01010`, `+0xe01014`) stays 0 throughout. The GPU cores are not powered.
+- KSM behaves exactly as in v43–v47.
+
+**Kext: Fender is switched on at driver init.** The `G17::AGXArmFenderChinook` vtable gives the following:
+- `G17::AGXFenderCommon::init` sets the "Fender power enabled" flag and calls vtable `+0x50` = `enableDynamicFenderGating` (`sgx+0xd06030 &= ~6`). The driver's resting value is therefore 0. The reset value `0x6` keeps dynamic power gating off.
+- `setFenderPowerEnabled(bool)` maps to `enableDynamicFenderGating`/`disableDynamicFenderGating`.
+- `getGPCPerformanceState` reads `sgx+0xe01000 & 0xf` only while `isFenderPowerEnabled`.
+- `AGXFirmware::isFenderPowerManagementEnabled` always returns 1.
+- The base `AGXFender` methods (`enableGPCPerfStateOverride`, `didGPUWakeUp`, `isPoweredOff*`, the config-RAM commands) are panic stubs on Chinook.
+
+**v49.** Right after the PMGR power-on of AFR and GFX, the probe does what `AGXFenderCommon::init` does: `sgx+0xd06030 &= ~6`. It also logs `+0xd06030` and `+0xe01000` again just before the tag-14 doorbell. `--fender gate|hold|off` selects v49, v48 or v47 behaviour.
+
+**v49 result.** Fender is not the blocker:
+- `sgx+0xd06030` went `0x6 -> 0x0` and stayed 0 through both ASC boots and the doorbells.
+- The GPC performance state `+0xe01000` still stays 0 throughout.
+- KSM, events and the firmware's RAM-stub writes are unchanged from v43–v48.
+- Conclusion: the cores are powered by the firmware when it leaves performance state 0, and it most likely needs the power/performance tables for that.
+
+**Kext: power/performance tables (next step).**
+- `AGXAccelerator::start` calls `populatePerfStateInfo<16,2>` for clock domain 1 (into `acc+0x1e1d8`) and clock domain 2 (into `acc+0x1e320`). The source is the `sgx` `perf-states*` ADT properties.
+- `AGXArmFirmware::initPowerAndPerformanceData` copies them into the firmware data buffer `[fw+0x2e8]`. It is a large function (~880 stores) that calls the base `AGXFirmware::initPowerAndPerformanceData`, `populateLinearPowerTransferTable` and `getAONPTDFrom*`.
+- We pass none of this. Mapping `AGXFirmware::allocFirmwareData`'s buffers onto our InitData regions comes first, then decoding the table offsets.
+- The probe will read the values from the ADT on the device. They are per-machine calibration data and are not published.
+
+**Firmware shared buffers and power tables (kext).**
+- `AGXFirmware::allocFirmwareData` allocates 8 shared buffers: CPU pointers at `fw+0x2c8..0x300`, GPU VAs at `fw+0x310..0x348`. Their sizes are `0x2850`, `0xc18`, `0x1048`, `0xe10`, **`0x12728`**, `0x68`, `0x800` and `0x88`.
+- `AGXArmFirmware::initFirmwareSharedData` places the GPU VAs into the per-ASC structures:
+  - Both GFX and GFX1 get buffer 0 at `+0x0` (our `HWDATA_0`: io_mappings at `+0x640`, event rings at `+0x2740`) and buffer 7 at `+0x8`.
+  - GFX gets buffers 1, 2, 3, 5 and 6 at `+0x254..+0x274`.
+  - **GFX1 gets buffer 4 (`0x12728` bytes, the power data) at `+0x481`.** This is our `HWD_GFX1_481`: 12 pages of 16 KiB (`0x30000` bytes), so it is large enough, but nearly empty. The firmware writes to it as far as `+0x122e0`.
+- `populatePerfStateInfo<16,2>` parses the ADT `cs-perf-states` (domain 1) and `afr-perf-states` (domain 2):
+  - Format: `u64 nrails, u64 nstates`, then for each rail and state a pair `{u64 uV, u64 Hz}`, then one `u64` minimum uV per rail.
+  - It fills a `PerfStateInfo`: `+0` nstates, `+4` nrails, `+0x8` freq[16] (Hz), `+0x48` mV[16][2], `+0xc8` mV clamped to the rail minimum.
+- `AGXArmFirmware::initPowerAndPerformanceData` writes these tables into buffer 0:
+  - Domain 1: `+0x1b64` nstates−1, `+0x1b6c` MHz[16], `+0x1bac` mV[16][2], `+0x1c2c` clamped mV.
+  - Domain 2: the same layout at `+0x1cac`, `+0x1cb4`, `+0x1cf4` and `+0x1d74`.
+  - It also writes a power transfer table at `+0x19e4`, derived tables at `+0x1a64` and `+0x1aa4`, and hundreds of fields into buffer 4.
+- The main GPU table (`perf-states`, `perf-states-sram`, `gpu-num-perf-states`, `perf-state-table-count`) is parsed in `AGXAccelerator::start`. Its destination is not decoded yet.
+- The probe writes none of this. The voltage tables will only be filled after the decode is complete.
+
+**Main GPU performance table (kext, full path).**
+
+*ADT parsing.* `AGXAccelerator::start` parses the main table relative to `B = acc+0x1c780`:
+- `gpu-num-perf-states` + 1 is the number of states. On J714c that is 13 + 1 = 14.
+- `perf-state-table-count` is the number of voltage tables. On J714c it is 4, and the maximum is 16.
+- `perf-states` holds, for each table `t` and state `s`, a pair `{u32 freq, u32 voltage}`.
+- `perf-states-sram` has the same format and holds the SRAM voltages.
+
+*In-driver tables.* The parsed table `T` sits at `B+0x180` and is `0x848` bytes:
+
+| Offset | Content |
+|---|---|
+| `+0x0` | number of states |
+| `+0x4` | number of tables |
+| `+0x8` | frequencies, `[16]` |
+| `+0x48` | voltages, `[16][16]`, entry at `s*0x40 + t*4` |
+| `+0x448` | SRAM voltages, `[16][16]` |
+
+Missing voltages are filled from table 0. The working copy `D` sits at `acc+0x1d148`:
+- If the flag `acc+0x501` is clear, `D` is a plain copy of `T`.
+- If it is set, `D` holds state 0 plus the states listed at `acc+0x1c87c`, and the full table also goes to `E` at `acc+0x1d990`.
+
+*Destination in buffer 0 (`HWDATA_0`).* Frequencies are converted to MHz.
+
+| Offset | Content | Written by |
+|---|---|---|
+| `+0x10e0` | `[fw+0xf18]` = number of states of `D` − 1 | `AGXFirmware::setupConfig` |
+| `+0x10e4` | frequencies of `D`, MHz`[16]` | `AGXFirmware::initPowerAndPerformanceData` |
+| `+0x1124` | voltages of `D`, `[16][16]`, row stride `0x40` | `AGXArmFirmware::initPowerAndPerformanceData` |
+| `+0x1524` | SRAM voltages of `D`, `[16][16]` | `AGXArmFirmware::initPowerAndPerformanceData` |
+| `+0x1924` | frequencies of `E`, MHz`[16]` | |
+| `+0x1964`, `+0x19a4` | two more `[16]` arrays, source not decoded yet | |
+| `+0x19e4` | linear power transfer table | |
+| `+0x1a24` | `float[16]` percent table derived from `D` (see below) | `AGXArmFirmware::initPowerAndPerformanceData` |
+| `+0x1a64`, `+0x1aa4` | tables derived from domain 2 | |
+| `+0x1ae4` onwards | fields from `acc+0x1c880..` | |
+| `+0x1b64` / `+0x1cac` | CS and AFR domains | |
+| `+0x1df4..+0x263c` | full table `E` (only with `acc+0x501`) | |
+
+The probe currently leaves all of `HWDATA_0+0x10e0..0x263c` zero, so the firmware has no performance state at all.
+
+*Before that range in buffer 0.* `+0x30` is the GPU VA of resource `acc+0x1c178`, and `+0x38..+0x638` holds 32 entries of `0x18` bytes from `acc+0x1c180`. The io_mappings follow at `+0x640`, consistent with our layout.
+
+*Accelerator flags and scalars.*
+- The `AGX·PI_300·X·A0·Accelerator` constructor stores the constants `[0,0,0,0,1,0,0,0]` at `acc+0x500..0x507`:
+  - `0x501 = 0`: no state subset, so `D` = `T`, and `E` (with `+0x1924` and `+0x1df4..`) stays zero.
+  - `0x505 = 0`: the CS domain is unused (`getPerfStateCap` panics for domain 1).
+  - `0x506 = 0`: the AFR domain is unused.
+- **On t6050 only the main GPU table is used.** The CS/AFR domains and the domain-2 tables at `+0x1a64`/`+0x1aa4` stay zero.
+- `[fw+0xf18]` (`AGXFirmware::setupConfig`) is the state count of `D` minus one, so 13 on J714c.
+- `[fw+0xf1c]` is the domain-0 cap from `getPerfStateCap` (14). Its destination is not found yet; `AGXCommandQueue::init` reads it.
+- `[fw+0xf20]` and `[fw+0xf24]` are only set with `0x505`/`0x506`, so not on t6050.
+- State 0 of the table has frequency 0 (the off state); the other 13 are operating points.
+
+*The `+0x1a24` table.* Let `n` be the state count and `idx0` = `buf4+0xb94` / 100 (0 here). With `f0` = freq[`idx0`] and `fmax` = freq[`n`−1], entries `idx0..n−2` are `(freq[i] − f0) × 100 / (fmax − f0)` as `float32`. Entry `n`−1 is `100.0`, and the rest are zero.
+
+*Still undecoded.*
+- The source of `+0x1964` and `+0x19a4`, the power transfer table at `+0x19e4`, and the fields from `+0x1ae4` on.
+- The destination of `[fw+0xf1c]`.
+- Most of the power buffer (buffer 4), for example `+0xb44`, `+0xb94`, `+0x21e0..+0x2260`, `+0x22d4..+0x22e0` and `+0x121d4`.
+
+**v50 (built, deployed).**
+- Before powering the GPU, the probe reads this machine's ADT. It tries `/sys/kernel/debug/j714c_smp/adt` first, mounting debugfs if needed. Otherwise it uses `/chosen j714c,adt` through `/dev/mem`, or `--adt FILE`.
+- It builds `T` from `arm-io/sgx` the way the kext does, including the fill of missing voltages from table 0. It then writes `HWDATA_0`:
+
+  | Offset | Content |
+  |---|---|
+  | `+0x10e0` | count − 1 |
+  | `+0x10e4` | MHz`[16]` |
+  | `+0x1124` | voltages`[16][16]` |
+  | `+0x1524` | SRAM voltages`[16][16]` |
+  | `+0x1a24` | percent table |
+
+- Only the table shape (14 states × 4 tables) is logged. The values are never printed and never committed.
+- Local check against a saved ADT passed:
+  - both parsers return the same `sgx` node;
+  - the count field is 13;
+  - frequencies 1..13 are monotonic and plausible;
+  - voltage rows 0..13 are filled;
+  - `pct[0] = 0` and `pct[13] = 100`.
+- `--no-perf-tables` gives v49 behaviour. If the ADT cannot be read, the probe stops before power-on.
+- `HWD_GFX1_481` did not need to grow: it is already `0x30000` bytes.
+- What to watch: whether the GPC perf state `+0xe01000` leaves 0 after the tag-14 doorbell, and whether events or a firmware crash follow.
+
+**v50 result (2026-12-05): tables accepted, no change.**
+- The ADT was read from debugfs and InitData was built with `perf=14x4`.
+- Both ASCs accepted INIT without a crash, and the MMU reported no faults.
+- Everything else matches v49:
+  - after tag 14, `+0x21010 = 1<<49`, KSM `+0x21208` goes `7→4`, `+0xe01000` stays 0, and no events arrive;
+  - the firmware writes the same shared-memory fields as before.
+- **The firmware's ep 0x20 INIT handler (function `0x21750` in the local image) copies `HWDATA_0` into its globals:**
+  - The tables: MHz `+0x10e4`, voltages `+0x1124` and SRAM `+0x1524`, and the float arrays `+0x1964`/`+0x19a4`/`+0x19e4`/`+0x1a24`.
+    - Only 4 voltage tables per state are copied, which matches `perf-state-table-count`.
+    - It also computes `1000.0 / MHz` for every non-zero frequency.
+  - 105 scalar fields: `+0x8f0`, **`+0xfb0..+0x10c8`**, `+0x1a64..+0x1aa0`, `+0x1cb4..+0x1cf0` (the AFR table), and **`+0x265c..+0x26d4`, `+0x272c..+0x2824`**.
+- Almost all of these scalars are zero in the probe. In the kext they are written by:
+  - `AGXFirmware::initFirmwareData`;
+  - `AGXArmFirmware::initFirmwareData`;
+  - `AGXArmFirmware::setupConfig` (`+0x1064`, `+0x280c`, `+0x281c`).
+- **Conclusion:** the tables alone are not enough. Without the power-controller configuration (periods, thresholds, flags), the firmware apparently never starts GPC power management.
+- Next (v51): decode these three kext functions and fill the `HWDATA_0` scalars.
+
+**`HWDATA_0` config scalars (kext) and v51.**
+- In both `initFirmwareData` functions, buffer 0 is `[fw+0x2c8]` and the source object is the accelerator `[fw+0x2a8]`. The helper `work/tools/buf0_stores.py` lists every store into buffer 0 together with its source.
+- **The feature-flag word `acc+0x6b8`** is built in three steps:
+  1. `AGXAccelerator::configureDevice`;
+  2. `AGX·PI_300·X·A0·Accelerator::configureDevice` ORs in `0x800184c0` and `0x0002003000000000`;
+  3. the `…AcceleratorX` variant ORs in `0x0001000018020000`, plus bits 34 and 42 under conditions.
+- For t6050 this gives:
+  - bits 7, 10, 36 and 37 = 1;
+  - bit 8 = 1 unless a debug flag is set;
+  - bits 11, 18, 20, 24, 29, 44 and 53 = 0.
+- **v51 sets the 24 fields whose t6050 value is fixed.** These are driver constants and chip flag bits, not calibration:
+
+  | Offset | Value | Offset | Value |
+  |---|---|---|---|
+  | `+0xfc4` | 1 | `+0x2694` | 1 |
+  | `+0xfdc` | 1 | `+0x26b8` | 1 |
+  | `+0xfe4` | 1 | `+0x26bc` | 1 |
+  | `+0xfec` | 24000 | `+0x26c0` | 1 |
+  | `+0xff0` | 1 | `+0x26c8` | `{1,1}` |
+  | `+0xffc` | 1 | `+0x26d0` | 1 |
+  | `+0x1000` | `{1,1}` | `+0x26d8` | all ones (8 bytes) |
+  | `+0x1010` | 1 | `+0x26e0..+0x26ff` | all ones |
+  | `+0x1020` | 31 | `+0x2700` | all ones (8 bytes) |
+  | `+0x104c` | `{0,1,1,0}` | `+0x271c` | 150 |
+  | `+0x2664` | 6 | `+0x27e8` | 1 |
+  | | | `+0x2818` | `{1,0}` |
+
+- **Still unknown, so still zero.** These fields come from accelerator state or virtual calls:
+  - `+0xfb0` (from `acc+0x11520`);
+  - `+0xff4`, `+0x10a4` and `+0x10cc` (virtual calls);
+  - `+0x100c`, `+0x1040`, `+0x1048` and `+0x268c` (from `acc+0x114a0..0x114ac`, probably the core configuration);
+  - `+0x10a8` (from `acc+0x114b0`);
+  - `+0x2668` and `+0x2670` (masks from `acc+0x4c0`/`acc+0x4c8`);
+  - `+0x267c`;
+  - `+0x26b0` (from `acc+0x14be8`);
+  - `+0x2660` (from `acc+0x714`) and `+0x2710` (from `acc+0x718`);
+  - `+0x27e4`, `+0x1024`, `+0x2810`, `+0x27f0`, `+0x1068`, `+0x1088`, `+0x10b4`, `+0x10d4`/`+0x10dc`, `+0x272c..+0x2738` and `+0xfcc`.
+- v51 logs `CFG: HWDATA_0 24 config fields`, and the step-4 header shows `cfg=24`. `--no-hwd0-config` gives v50 behaviour.
+
+**v51 result (2026-12-05): the firmware uses the new fields, and crashes.**
+- INIT, the barrier and DC_Init passed as before.
+- Right after tag 15, GFX sent a CRASHLOG. GFX1 did not crash.
+  - It was a data abort: `PC=0x9d94`, `FAR=0xe00`, `ESR=0x96000004`.
+  - Stack: `0x9d94 ← 0xa010 ← 0x29874 ← 0x29bd4 ← 0x24e30`.
+- **How the new fields reach the crash (local firmware image):**
+  1. The INIT handler copies `HWDATA_0` fields into globals based at `0x1092a0`: `+0xfc0` → `G[0x109d88]`, `+0xff0` → `G[0x109db0]`, `+0xff4` → `G[0x109db4]`.
+  2. The loop at `0x29854..0x29874` calls `0x9ff4` when `(counter % G[0x109db0]) | G[0x109d88] == 0`. `+0xff0` was 0 in v50 and is 1 in v51, so the call now happens on every pass.
+  3. `0x9ff4` → `0x9d54` loads the u64 pointer at `HWDATA_0+0x27d8` and then reads `[ptr+0xe00]`. The pointer was 0, hence `FAR=0xe00`.
+- The same pointer is also read at `0xe574`, `0xe5e8`, `0x27bd4` and `0x2813c`.
+- **In the kext**, `AGXFirmware::initFirmwareData` fills this area:
+  - `+0x27d4` (8 bytes) = `[[acc+0x520]+0x28]`, the GPU VA of another shared buffer;
+  - `+0x27dc` = `acc+0x13bb0`.
+- The kext's `+0x27d4` and the firmware's `+0x27d8` are 4 bytes apart; this is not explained yet.
+
+**v52 (built, deployed).**
+- A new zeroed 4-page region `HWD_27D8` is appended to the region list. Its GPU VA goes into `HWDATA_0+0x27d8`.
+- The 24 v51 fields stay.
+- The log shows `CFG: HWDATA_0 +0x27d8 = HWD_27D8 …`, and section 8 lists what the firmware writes there.
+- What to watch: whether the crash is gone, the contents of `HWD_27D8`, and `+0xe01000` and KSM `+0x21208` after tag 14.
+
+**v52 result (2026-12-05): no crash; the periodic power/stats task runs.**
+- INIT, the barrier, DC_Init and tags 15 and 14 all passed with no CRASHLOG.
+- **New: RX doorbells.** Right after tag 15, GFX started sending `0x0042000000000000` on ep 0x20 (an RX doorbell, like Asahi's `MSG_RX_DOORBELL`), one per sample.
+- **Each sample goes into the stats channel CH1F0** (`REG_B+0x1f0`):
+  - entries are `0x48` bytes apart;
+  - `+0` is the u32 type `0x13`;
+  - `+4` is a rising timestamp, about `0x5e00` apart;
+  - `+8` is 1.
+- The ring filled at `w=255`, because the host never consumed it.
+- The 64 doorbells used up the receive loop's limit (`rx=64`), so observation ended early.
+- GFX `CPU_STS` became `0x4e`, where it was `0x6e`: bit 5 is now clear.
+- The firmware only reads `HWD_27D8` (no changes).
+- Unchanged: KSM `+0x21208` still goes `7→4` and `+0xe01000` stays 0. The dummy slots 0, 11 and 58 got the same writes as in earlier versions.
+
+**v53 (built, deployed).**
+- The probe now acts as the host. On every RX doorbell it counts the CH1F0 message types and sets `read = write` on every GFX/GFX1 RX channel.
+- Doorbells no longer count toward the 64-message limit, and only the first 4 are logged.
+- Receiving continues for 1.5 s after the last tag (before: effectively 0.6 s).
+- Section 6 logs `RX doorbells (0x42): N; drained: …` with per-type counts. `--no-rx-drain` gives v52 behaviour.
+- What to watch: the number of samples, any other message types or channels, and whether `+0xe01000` or KSM move once the ring never fills.
+
+**v53 result (2026-12-05).**
+- No crash.
+- The probe drained 2022 CH1F0 entries: 2020 of type `0x13` and **2 of a new type `0x20`**.
+  - Only 10 doorbells arrived, so the firmware does not ring once per entry.
+  - Samples come about every 1 ms.
+  - The `0x20` entries had already been overwritten by the time of the dump.
+- GFX `CPU_STS` is back to `0x6e`. So v52's `0x4e` meant the firmware was waiting for room in the full ring.
+- The other RX channels stay silent.
+- The GPU is still not powered: KSM goes `7→4` and `+0xe01000` stays 0.
+
+**v54 (deployed).** While draining, the probe keeps raw `0x48`-byte copies of the first `0x13` entry and of up to 8 entries of any other type, with the time since receiving started. Section 6 logs them as `GFX/CH1F0[idx] type=… t+…s: …`.
+
+**v54 result (2026-12-05).**
+- No crash. 10 doorbells arrived, and the probe drained 2021 entries of type `0x13` and 2 of type `0x20`.
+- A `0x13` entry holds a u32 type and a u32 timestamp; the other `0x40` bytes are zero.
+- A `0x20` entry is all zero apart from its type. The two arrived at `t+2.03 s` and `t+2.89 s`.
+- **What `0x9ff4` computes (local firmware image).** For several firmware tasks (structs `G[0xb6950]`, `G[0xb6970]`, `G[0xb6990]` and `G[0xb69b0]`), it works out `100 − busy%` from the timer.
+  - So CH1F0 carries the firmware's own CPU-load statistics, not GPU power data.
+  - The task that came alive in v52 is load accounting, not GPU power management.
+- The GPU is still unpowered: KSM goes `7→4` and `+0xe01000` stays 0.
+- **Main hypothesis now:** the `HWDATA_0` core-configuration fields are still zero.
+  - These are `+0x100c`, `+0x1040`, `+0x1048` and `+0x268c` (from `acc+0x114a0..0x114ac`).
+  - They also include the masks `+0x2668`/`+0x2670`, built from the core counts at `acc+0x4c0`/`acc+0x4c8`.
+  - If the firmware sees zero cores, it has nothing to power on.
+
+**Checking the hypothesis, and v55 (2026-12-05).**
+- **The core-configuration hypothesis is wrong.**
+  - `acc+0x112d4..0x119b3` is `AGFDPEPPTConfigData`. It is filled by `vtable+0xd80` = `AGXAccelerator::populateDPEPPTConfigData`.
+  - On G17X (checked against the `AGXAcceleratorG17X` vtable) that method only zeroes `0x6e0` bytes.
+  - So `+0x100c`, `+0x1040`, `+0x1048`, `+0x268c`, `+0x10a8`, `+0xfb0` and `+0x27e4` are 0 on macOS as well.
+- **`AGX·PI_300·X·A0·Accelerator::populateKSMCompletionQueue(AGFKSMCompletionQueue[4])`** is called from `initFirmwareData` with `HWDATA_0+0x273c` (kext layout). Each descriptor is `0x20` bytes:
+
+  | Offset | Content |
+  |---|---|
+  | `+0`, `+8` | GPU VAs of two buffers |
+  | `+0x10` | `acc+0x11668` |
+  | `+0x14` | 64 |
+  | `+0x18` | queue index |
+  | `+0x1c` | 0 |
+
+  These are exactly the probe's "event rings" at `+0x2740`, which also have `+0x14 = 64` and `+0x18 = index`. Only `+0x10` differs: the probe writes 64.
+- **A 4-byte shift.** Comparing the INIT handler's load widths with the kext's stores shows that from kext `+0x2728` on, the firmware offsets are 4 bytes higher:
+  - u64 `+0x2734` ← kext u64 `+0x2730`;
+  - bytes `+0x2828`/`+0x2829` ← kext bytes `+0x2824`/`+0x2825`;
+  - `+0x2740` ← kext `+0x273c`;
+  - `+0x27d8` ← kext `+0x27d4`.
+
+  Up to `+0x26d4` there is no shift (u64 `+0x26b0` matches). The boundary lies between `+0x26d8` and `+0x2728`, so `+0x2714..+0x2720` are left as in v51.
+- **v55 (deployed)** moves the two v51 fields in this zone to the shifted offsets: 1 goes to `+0x27ec` (was `+0x27e8`), and `{1,0}` goes to `+0x281c` (was `+0x2818`). Everything else is as in v54.
+- What to watch: firmware behaviour (the INIT handler copies these fields into its globals), plus `+0xe01000` and KSM `+0x21208` after tag 14.
+- **v55 result:** no change. No crash, 10 RX doorbells, 2019 `0x13` and 2 `0x20` entries drained; KSM `+0x21208` 7→4, `+0xe01000 = 0`, `CPU_STS 0x6e`. The section-8 list of changed regions matches v54. The shifted `+0x27ec`/`+0x281c` fields have no visible effect.
+- **Who writes `+0xe01000`:** the firmware's only `str wN, [xM, #0x1000]` is at `0x2f110`, inside an interrupt-controller driver (mask words at `+0xa00..+0xa3c` and `+0xa80..`, `+0x1000/+0x1004 = 10`, `+0x1010/+0x1014`, polls `+0x818`/`+0x820`). The same driver touches `+0x4100/+0x4104`, past the 0x4000-byte slot-40 window (`sgx_coremask`), so it is a different block. The firmware does not write `+0xe01000` directly; per the kext (`AGXFenderCommon`) it is a status register that the hardware or power controller sets.
+- **Where the 4-byte shift comes from:** a kext version mismatch, not a decoding error. Our disassembled kext (362.5.1) is from macOS 27.2, while iBoot loads the GFX firmware for Linux from 27.3 (26C5035r). In the 27.3 kext, `AGXArmFirmware::initFirmwareData` inserts a new u32 at `+0x2720` = `acc+0x284` × 1000 (saturating; `acc+0x284` is the progress-timer interval in seconds) and a zero u64 at `+0x2724`. Everything from `+0x2720` on moves by 4. `allocFirmwareData` is unchanged across 27.2, 26C5035r and 26C5056a. The firmware object holds CPU pointers at `+0x2c8..+0x308` (`HWDATA_0` = 0x2850 bytes, then 0xc18, 0x1048, 0xe10, 0x12728, 0x68, 0x800, runtime-sized, 0x88) and the GPU VAs 0x48 bytes later. `HWDATA_0` stores are identical in 26C5035r and 26C5056a; other buffers differ in places. Anything the probe took from the 27.2 kext needs rechecking against 26C5035r.
+- **Dumping the real InitData from macOS:** with SIP off, `fbt` has probes for `com.apple.AGXG17X`, including the `AGXArmFirmware` methods. `work/tools/agx-initdata-dump.d` hooks the first `kickFirmware`/`checkGPUProgress`/`isFWAwake` call and dumps every buffer above with `tracemem`; `work/tools/agx_dump_parse.py` converts the output to binary files. The dump contains per-machine calibration, so it stays local.
+- **Dump results (macOS 27.3 26C5056a; kept local).** Kernel pointers on M5 carry an MTE tag in the top byte, so the D script checks only bits 48..55. There is one firmware object, and its buffers are contiguous in GPU VA space.
+  - Region mapping (`initFirmwareSharedData`): REG_B GFX = `[fw+0xa80]`, GFX1 = `[fw+0xbb0]`. `REG_B+0` is HWDATA_0; `+8`/`+0x10` are the `+0x300` (empty) and `+0x308` (0x88-byte) buffers; `+0x254..+0x274` are the `+0x2d0/+0x2d8/+0x2e0/+0x2f0/+0x2f8` buffers; **`REG_B_GFX1+0x481` is the 0x12728-byte `+0x2e8` buffer**.
+  - **That `HWD_GFX1_481` buffer is populated in macOS** (678 non-zero words that look like power configuration). The probe leaves it empty apart from the `+0x8284` pointer. This is the prime suspect for the unpowered GPU.
+  - **io_mappings differ.** `+0x18` is the window's offset from `0x2300000000` for sgx regions (0 otherwise); `+0x20` is 2 for almost every slot; `+0x10`/`+0x14` are total size and element size. macOS maps real regions outside sgx in slots 0, 3, 4, 9, 10, 11, 12, 14, 15, and sgx slots 18, 22, 44, 52, 58. Slot 50 (`sgx_sapt`) is empty in macOS.
+  - HWDATA_0 config: every `HWD0_CONFIG` field matches except `+0x1010` (0 in macOS). macOS also sets fields the probe leaves at zero, including `+0x1040`, `+0x268c` and the masks at `+0x2668/+0x2670`, which reopens the "zero cores" hypothesis. `+0x30` is 0 in macOS.
+  - Perf tables: state count, frequencies and voltages match the probe's ADT-derived tables. The SRAM table is `max(volt[s], floor)` with a floor below the `perf-states-sram` value; the percent table is `100·(f[i]−f[1])/(f[13]−f[1])`.
+- **v56 (deployed)** reproduces the macOS InitData. io_mappings follow the macOS table exactly (`MACOS_IOMAP`): 30 real regions mapped as MMIO, empty slots with `+0x20 = 2`, slot 50 dropped. `--iomap-dummy SLOTS` keeps chosen slots on RAM dummies; `--iomap legacy` gives v55 behaviour. The per-machine values come from a template on the ESP (`/mnt/esp/j714c/agx-initdata/`, this machine's dump, never committed). From it the probe copies the kext-written HWDATA_0 ranges (including the perf tables) and the whole `HWD_GFX1_481` buffer, keeping its own pointers. `+0x27e0` and `+0x27d8` point to `HWD_27D8` and `HWD_27D8 + 0x8000`, and `+0x30` and `+0x1010` are 0, as in macOS. An offline build checked against the dump differs only in pointers, the firmware's runtime area `+0x30..+0x63f`, and the KSM queues.
+- **v56 result:** the template loaded, all 30 real io_mappings regions were mapped, and the system did not hang. GFX1 crashed right after the barrier with a translation-fault data abort at a macOS VA (`0xfffffc20c07d80d8`). The GFX1 buffer holds a second macOS pointer at u64 `+0x11a4c` (4-byte aligned, so an 8-byte scan missed it). GFX logged a new CH1F0 entry of type `0x1a`.
+- **v57 (deployed)** points `+0x11a4c` at a new zeroed probe buffer (8 pages). It also scans every template range in 4-byte steps for firmware/kernel VAs, replacing known ones and zeroing and logging unknown ones. Dump script v2 also dumps the firmware object, so the buffer behind `+0x11a4c` can be located and dumped on the next macOS boot.
+- **v57 result: no crash, first GPC perf-state change.** Both ASCs accepted DC_Init (CH1A0 r=1/m=1/w=1 on GFX and GFX1). GFX1 consumed its own DC_Init this time, so the type-0x3c companion was not needed. AGX `+0xe01000` (GPC perf state) went 0→1, with `+0xe01010` = 5 and `+0xe01014` = 2; that register had always stayed 0 before. CH1F0 carries new message types: 0x1a (alternating 0/1) on both ASCs, plus 0x11 and 0x19 on GFX1 (0x19 holds small values: 9/1/1/9/0x64/6). The periodic 0x13 stats are gone.
+- **Probe bug in v57:** when the companion was skipped, its timestamp stayed unset. That stopped the rest of the sequence: no recheck ring, no kick 0x86, no TX CL_0 tags 15/14.
+- **v58 (deployed)** starts the next step's timer when the companion is skipped, so the full sequence runs.
+- **v58 result:** the full sequence ran without a crash, and tags 15 and 14 were consumed (`cl0_r` 1→2). The KSM hardware slot was not programmed: `sgx+0x21008 = 0` and `+0x21208` stayed 7. The cause is the firmware flag `G[0x109e1c]`, which is copied at INIT from `HWDATA_0 +0x2730` (the kext sets it from bit `acc+0x11671`; macOS has 1). With 1, the firmware inserts notifier commands itself and leaves the KSM slot programming to the host. GFX1 now also writes KTrace (CH1E0, type 5), CH1F0 type 0x12, and power-management-looking values (timestamps and floats) into the GFX1 buffer.
+- **v59 (deployed)** forces `+0x2730 = 0` over the template (`--hwd0-2730`, default 0; `template` = v58), so tag 15 programs the slot again while the GPC stays in perf state 1.
+- **v59 result: the GPU accessed memory for the first time, and faulted.**
+  - Tag 15 programmed the KSM slot (`sgx+0x21008` = HWQ descriptor, `+0x21038 = 1`).
+  - 20 ms after tag 14, `+0x21208` went 7→4, then GFX rang an RX doorbell. There was a new CH1C0 entry and a new CH1F0 type 0x16.
+  - `MMU_FSTS` was non-zero for the first time: valid, reason 4 (no access), read. `MMU_FADR << 6` = HWQ + 0x280.
+  - Cause: every probe region was mapped with `OS=1 AP=1 UXN=1 PXN=0`. Per m1n1 `hw/uat.py`, that gives the firmware RW and the GPU no access.
+  - No crash log was written.
+- **v60 (deployed)** maps HWQ and EVRING with `OS=1 AP=0 UXN=1 PXN=1` (firmware and GPU RW, as m1n1 maps shared buffers). `--gpu-pte none` = v59.
+- **v60 result:** the HWQ fault is gone. After tag 14, KSM registers moved further: `+0x21010` low 1→2, `+0x21030 = 1`, `+0x211f0 = 1`, `+0xc020 = 0x80b`, `+0xc120 = 1`. The GPU then faulted on a NULL read: `MMU_FSTS = 0x800901a111` (decoded tentatively with the pre-G14X Asahi layout: unmapped, read, level 2) and `MMU_FADR = 0`.
+- **v61 (deployed)** fills every u64 of the HWQ NOP entry outside the known fields with a distinct unmapped canary VA (`0xca_0000_0000 | offset << 16`). If the GPU dereferences one, the fault address names the field; section 6 decodes it. `--hwq-entry nop` = v60.
+- **v61 result:** same as v60, with the same NULL fault. The canaries were not hit, so the NULL does not come from entry 0. In v59 the first GPU access was HWQ +0x280, which is entry 1. The low field of `sgx+0x21010` is 1 before the kick and 2 after, so the queue probably starts at timestamp/index 1 and ran the all-zero entry 1.
+- **v62 (deployed):** `--hwq-index auto` reads `sgx+0x21010` before tag 14 and writes the entry at that index with that timestamp, keeping entry 0. `fill` writes NOPs into all 256 slots; `0` = v61.
+- **v62 result: the GPU executed the queue entry and wrote its first event, and the firmware crashed parsing it.**
+  - With the entry at index 1 (ts 1) there was no MMU fault.
+  - After tag 14: `+0x21168` (event ring 0 write counter) 0→0x10000, `+0x21020` 0→1, and `+0x211e0` took the canary from entry `+0x178`.
+  - EVRING ring 0 got an event: word 0 `0x0001000000000034` (queue 0, HWQ index 1), plus two timestamps.
+  - GFX then crashed: `dc civac` on NULL (`ESR 0x96000144`, `FAR 0`).
+  - The firmware's event handler (`0xf16c → 0xc22c`) expects event `+0x30` to be a stamp pointer and `+0x38` a 0x78-byte record; both were 0.
+  - The kext's `encodeNOPKickEntry` writes `+0x178 = 0` and fills a 4×u64 payload at `+0x128..+0x140`.
+- **v63** (deployed, never run; superseded by v64) builds the entry like the kext. Canaries go only in the payload; everything else, including `+0x178`, is 0. `--hwq-entry canary-all` = v62.
+- **v64** rings the KSM slot once per entry in `--hwq-plan` (default `nop,work`).
+  - Kick 1 is the v63 kext-style entry.
+  - Kick 2 is a work record in the G17G drm-shim layout: `+0x10` points to `KSM_DESC` (u32 selector 3 at `+0`), `+0x18` to `KSM_QREC`; `+0x20`, `+0x28`, `+0x138`, the two locators at `+0x150/+0x158`, `+0x178` and `+0x180` use the drm-shim values.
+  - Both new pages are mapped FW+GPU RW.
+  - In auto index mode only the entry the queue runs next is written (no duplicate at index 0).
+  - `MMU_FSTS`/`MMU_FADR` are logged 20 ms after each kick.
+- **v64 result:** GFX crashed on kick 1 (the NOP entry), exactly as in v62, so kick 2 never ran.
+  - The crash: `PC 0x48370`, `LR 0xc270`, `FAR 0`, `ESR 0x96000144`.
+  - `+0x211e0` took 0 from entry `+0x178`, `+0x21168` went 0→0x10000, and `MMU_FSTS` stayed 0.
+  - EVRING again held only word 0 `0x0001000000000034` and the two timestamps.
+  - So `+0x178 = 0` does not suppress the event.
+  - The loop at `0xf140` passes the EVRING entry itself to `0xc22c`.
+  - The filter `0xbfc8` finds the HWQ entry (`slot base + ((w0 >> 39) & 0x1fe00)`). It reads entry `+0x20` as a dependency mask and `+0x28..` as dependencies.
+  - Event `+0x30` (an item whose u32 `+0` is read) and `+0x38` (a 0x78-byte record) match the drm-shim work record's `+0x10` (selector item) and `+0x18` (0x80-byte queue record).
+  - Conclusion: the KSM copies them into the event, so any entry with `+0x10`/`+0x18` = 0 crashes the handler.
+- **v65** defaults to `--hwq-plan work` (one kick, the work record).
+  - `KSM_QREC` gets the drm-shim numeric words:
+    - `+0x20 = 0xFFFFFFFF00000000`;
+    - the priority family `+0x28..+0x3c` for priority 1;
+    - `+0x40 = 0x119 << 32 | 0xFFFFFFFF`.
+  - Its pointer fields stay 0, so a crash names the field that is needed next.
+- **v65 result: the work record ran without a firmware crash; then the GPU faulted.**
+  - After the kick, KSM state moved: `+0x21010` low 1→2, `+0x21030 = 1`, `+0x211f0 = 1`, `+0x21208` 7→4, `+0xc020 = 5`.
+  - No event was written (`+0x21168 = 0`, EVRING empty). GFX and GFX1 stayed up, with no crash log.
+  - `MMU_FSTS = 0x802281b111`. Decoded with m1n1's `R_FAULT_INFO` field layout: read, level 2, unit `0xd8`, context 0.
+  - Fault address `MMU_FADR << 6 = 0x7200340040`.
+  - The work record locators hold a VA shifted right by 5 in their low 35 bits: `+0x150` → `0x7200340040`, `+0x158` → `0x7200340760`.
+  - The drm-shim maps the compute descriptor at that low (TTBR0) address (`COMPUTE_DESCRIPTOR_LOW = 0x7200340000`) and steps the locators by `delta / 0x20` for later descriptors.
+  - Our context-0 TTBR0 was an empty L1.
+- **v66** adds a TTB0 L2 and L3 table and maps the `KSM_DESC` page at `0x7200340000` (L1[7], L2[0x100], L3[0xd0], FW+GPU RW), so the GPU reads the same page the firmware sees. `--desc-alias none` = v65. The descriptor is still zero apart from selector 3.
+- **v66 result:** the `0x7200340040` fault is gone; the GPU read the descriptor.
+  - It then faulted on a NULL read: `MMU_FSTS = 0x800901a111` (unit `0xd0`), the same value as in v60.
+  - KSM state: `+0xc020 = 0xb`, `+0xc120 = 1`. No event, no crash.
+  - In the drm-shim, the selector-3 descriptor holds a 40-entry register program at `+0x40` (12-byte `u32 reg, u64 value`) and a 4-entry secondary program at `+0x760`. The locators point at these two arrays (`+0x740`/`+0xE60` repeat them for the firmware).
+  - With a zero descriptor, the CDM base register (`0x1A420`) was 0.
+- **v67** fills the descriptor in the drm-shim layout (context 0) as an empty compute job.
+  - The register program points the CDM at a stream holding only the terminator `0x40000000`.
+  - Resource, robustness and scratch point at zero pages, aliased in TTB0 at `0x7200344000..0x7200370000`.
+  - Firmware-side pointers (scheduler, dispatch A/B, status A/B, shared control, zero page) point into a zeroed FW+GPU RW page.
+  - `--desc-fill zero` = v66.
+- **v67 result: the first job completed on the GPU.**
+  - There was no MMU fault (`MMU_FSTS = 0`), and the event ring 0 write counter `+0x21168` went 0→0x10000.
+  - EVRING got an event: word 0 `0x0001000000000033`, timestamps at `+0x10/+0x18/+0x28`, `+0x30` = `KSM_DESC`, `+0x38` = `KSM_QREC`. This confirms that the KSM copies the work record's `+0x10/+0x18` into the event.
+  - The firmware handler then crashed: `PC 0x1e2e4` (called from `0xca3c`), `ESR 0x96000004`, `FAR 0xc800000000000008`.
+  - At `0xca1c` it loads a u64 from descriptor `+0xFAC` and a u32 from `+0xFF9`, then calls `0x1e2c0`. That function returns at once when the u64 is 0.
+  - The u64 at `+0xFAC` overlaps the two low bytes of shared control (`+0xFB2`). The drm-shim's single-compute shared support (`0xFFFFFC20C08B0000`) is 64 KiB aligned, so for them it reads 0. Ours was `…c800`.
+- **v68** moves shared control to its own zeroed, 64 KiB-aligned FW+GPU RW page (`KSM_SHR`, L3 slot aligned to 4), so `+0xFAC` reads 0.
+- **v68 result:** the firmware got past `+0xFAC` and wrote the scheduler record (`KSM_AUX`): counters at `+0x08/+0x18`, descriptor `+0xF40` at `+0x74`, dispatch identity at `+0xb8`, `+0xc0 = 2`. The job's event was again in EVRING.
+  - It then crashed at `0x18d20` (`FAR 0x14`), in `AGFAcceleratorProcessTimeStampQueue` (named by the firmware's own error string), called from `0xe904` with queue record `+0x10` = 0.
+  - That function reads `+0x14`/`+0x10` of the object and stops when its u64 `+0` is 0.
+  - In the drm-shim, queue record `+0x10` is a zeroed job-list page; `+0x00` is a zeroed pointer block; `+0x70` is channel control (queue aux: `+0 = 0x1000000ffff`, `+0x20 = 0x2000000000000`, `+0x30 = 0xff000000`).
+- **v69 (deployed)** gives `KSM_QREC` those three pages (`KSM_PTRS`, `KSM_JOB`, `KSM_QAUX`, FW+GPU RW). `+0x08` (item ring) stays 0. `--qrec-fill none` = v68.
+
 ## Firmware
 
 * macOS kernelcache kexts: `com.apple.AGXG17X` (`362.5.1`), `com.apple.AGXFirmwareKextG17XRTBuddy` (`1`), `com.apple.AGXFirmwareKextRTBuddy64` (`362.5.1`), `com.apple.iokit.IOGPUFamily` (`162.16.1`).
@@ -285,6 +657,102 @@ In `m1n1-t6050/src/kboot_gpu.c`, `dt_set_gpu()` currently supports up to `T6022`
 4. **Stage 4 — `START_EP` (`1`/`32`/`33`), UAT/MMU, & G17 `InitData`/dual-ASC Phase 1 `INIT` (done):** `START_EP(1, 32, 33)`, clean RTKit shutdown (`AP_PWR_STATE 0x10` / `IOP_PWR_STATE 0x0`), carveout zero state (`gpu-uat-probe`), UAT/SAPT/MMU MMIO (`gpu-mmu-probe`), the 16+16 page dual-ASC split of `gfx-shared-region` + auto-linked `L1[2]` (`0x108fff24000`), and bidirectional `mlock`-pinned Linux RAM translation via UAT are hardware-verified. In `gpu-init-probe` v11 (`IMG_2893`, 60 isolated 16 MiB `io_mappings` windows via `L2[1..30]`), **both `GFX` and `GFX1` completed Phase 1 of `ep 0x20 INIT` with ZERO crashes (`crash=[]`)**, zero MMU/SAPT faults, unwritten `0xef` crashlogs, `CPU_STS=0x6e`, `FWSTS_GFX`/`FWSTS_GFX1 +0x0=0x100000000` / `+0x10=0x100000001`, 89 `IOMAP_DUMMY` writes across slots 0/11/20/31 and 11 `IOMAP_SINK` writes across slots 17/20 (`HWDATA_2 +0x0=0x1`, `EXTRA_B0_GFX +0xc910/+0xc920`), and both sent the `ep=32 (type=0x9): 0x0009000000000000` init barrier notification.
 5. **Stage 5 — Phase 2 barrier ack, live channels (`DevCtrl` / `FWLog`), & real MMIO blocks (in progress):** In `gpu-init-probe` v12 (`IMG_2897`), both `GFX` and `GFX1` accepted `0x0089000000000000` on `ep 0x21` after their `ep=32 type=0x9` barrier messages with ZERO crashes (`crash=[]`), `CPU_STS=0x6e`, zero MMU/SAPT faults, and `GFX1` wrote `HWD_GFX1_481 + 0x10 = 0x4` (`53/60` unchanged subregions). In `gpu-init-probe` v13 (`IMG_2899`), ringing `0x0084000000000011` on `ep 0x21` also completed with zero crashes (`crash=[]`) and `CPU_STS=0x6e`, with `DevCtrl CH1A0: GFX(r=0, w=1) GFX1(r=0, w=1)` because G17 TX/DevCtrl descriptors in `regionB` use a 32-byte 4-pointer format (`state+0x00`, `state+0x10`, `state+0x20`, `ring`) at `+0x020..+0x19f` (12 TX queues) and `+0x1a0..+0x1bf` (`DevCtrl`), while RX channels at `+0x1c0..+0x1ff` stay 16-byte `(state, ring)` pairs. In `gpu-init-probe` v14 (`IMG_2901`), switching `populate_reg_b_ptrs()` to the 32-byte 4-pointer layout caused **`GFX` to cleanly dequeue and execute `DC_Init` (`0x15`)**: `DevCtrl CH1A0: GFX(r=1, m=1, w=1)` (`CH1A0_STATE_GFX +0x0=0x1, +0x10=0x1`), zero crashes (`rx=2 crash=[]`), zero `MMU_FSTS`/`SAPT_ERR`, unwritten `0xef` crashlogs, `CPU_STS=0x6e`, while `GFX1` stayed at `(r=0, m=0, w=1)`. In `gpu-init-probe` v15 (`IMG_2902`), sequential submission (`GFX` `0x15` → wait `gfx_r=1` → `GFX1` `0x2a` + dual `ep 0x21` doorbell to `GFX1` then `GFX`) with `regionC +0x6a = 3` completed cleanly (`GFX(r=1, m=1, w=1)`, `GFX1(r=0, m=0, w=1)`, zero crashes, quiet RX channels). In `gpu-init-probe` v16 (`IMG_2905`), enabling `SUB200_GFX` / `SUB200_GFX1` (`+0x00 = 0x7ff`, `+0x04 = 1`) also ran with zero crashes (`rx=2 crash=[]`, both `CPU_STS=0x6e`, zero `MMU_FSTS`/`SAPT_ERR`, unwritten `0xef` crashlogs, `GFX(r=1, m=1, w=1)`, `GFX1(r=0, m=0, w=1)`). Verified `t6050` physical MMIO windows for key `io_mappings` slots: slot `17` = `0x2300000000` (size `0x21500`), slot `31` = `0x2300d04000` (size `0x8000`), slot `36` = `0x2300d40000` (size `0x4000`), slot `40` = `0x2300e00000` (size `0x4000`), and slot `50` = `0x2300d24000` (SAPT, size `0x100`). In `gpu-init-probe` v17 (`IMG_2906`), **`GFX` cleanly dequeued and executed BOTH `DC_Init` (`0x15`) AND the `0x3c` companion `DevCtrl` command in slot 1** (`DevCtrl CH1A0: GFX(r=2, m=2, w=2)` `CH1A0_STATE_GFX +0x0=0x2, +0x10=0x2`), writing **`EXTRA_B0_GFX + 0xe718 = 0x1`** right next to the inter-ASC sync block (`+0xe71c/+0xe720`). In `gpu-init-probe` v18 (`IMG_2907`), post-`0x3c` `GFX1` doorbell + `0x0087000000000010` kick completed with zero crashes (`rx=2 crash=[]`, both `CPU_STS=0x6e`, `GFX(r=2, m=2, w=2)`, `GFX1(r=0, m=0, w=1)`). In `gpu-init-probe` v19 (`IMG_2909`, RAM shadow of live `sgx` ID + 32-core mask in slots `31`/`40`), **`IOMAP_DUMMY` writes increased from `89` to `90` (`slot 36`: `33` → `34`)**, confirming the firmware read the real core-mask/`sgx` ID data and reacted in `slot 36` (`0x2300d40000`), with concrete register offsets/values visible across all 11 touched slots (`s0+0x630=0x800000`, `s11+0x250=0x20000000000000`, `s20+0x0=0x1010100000000`, `s31+0x2020=0x1000000001`, `s36+0x0=0x100000000`, `s40+0x1780=0xfe60`, `s46+0x80=0x1f001f`, `s58+0x80=0x1f001f`, `s17+hi+0xa0=0x30000000e60054`, `s20+hi+0x0=0x1010100000000`, `s23+hi+0x0=0x1`, `s24+hi+0x0=0x1`). Running `--real-mmio` without rebooting (`IMG_2910`) hit `EPMAP failed/timeout (init_STS=0x6e, msgs=0)` because `t6050` ASCs only cold-boot once per Linux boot; `gpu-init-probe` v20 adds a warm-ASC guard + `mmio=` mode tag in Step 4 and short wrapper `kernel/rootfs/bin/gp-mmio` (`j gp-mmio`). In `gpu-init-probe` v20 cold-boot `j gp-mmio` (`IMG_2911`, `mmio=REAL(31,40)`), **real `sgx` hardware MMIO slots `31` (`0x2300d04000`, 2 pages) and `40` (`0x2300e00000`, 1 page) were mapped via `PTE_FW_MMIO` (`0x00c0000000000747`) and accessed live with ZERO crashes (`rx=2 crash=[]`)**, both `CPU_STS=0x6e`, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d` (no fault), unwritten `0xef` crashlogs, `DevCtrl CH1A0: GFX(r=2, m=2, w=2) GFX1(r=0, m=0, w=1)`, `EXTRA_B0_GFX +0xe718=0x1`, and `IOMAP_DUMMY` dropped cleanly from `90` (`IMG_2909` RAM shadow) to `86` (`slots={0:1, 11:2, 20:2, 36:34, 46:24, 58:23}` — confirming slots `31`/`40` went to real hardware while `slot 36` stayed at `34` writes). `gpu-init-probe` v21 expands `--real-mmio` (`j gp-mmio`) to map all four active `sgx` MMIO slots `17, 31, 36, 40` (`0x2300000000` 9 pages, `0x2300d04000` 2 pages, `0x2300d40000` 1 page, `0x2300e00000` 1 page) and adds `--mmio-slots` for per-slot bisection. In `gpu-init-probe` v21 cold-boot `j gp-mmio` (`IMG_2914`, `mmio=REAL(17,31,36,40)`), **all 4 active `sgx` windows passed with ZERO crashes (`rx=2 crash=[]`)**, both `CPU_STS=0x6e`, `MMU_FSTS=0`, `MMU_FADR=0`, `SAPT_ERR=0x0000010d` (no fault), unwritten `0xef` crashlogs, `DevCtrl CH1A0: GFX(r=2, m=2, w=2) GFX1(r=0, m=0, w=1)`, `EXTRA_B0_GFX +0xe718=0x1`, `IOMAP_DUMMY` dropped cleanly from `86` to `52` (`86 - 34 = 52`, `slots={0:1, 11:2, 20:2, 46:24, 58:23}`), and `IOMAP_SINK` dropped cleanly from `11` to `4` (`11 - 7 = 4`, `slots={20:2, 23:1, 24:1}`), confirming all writes to slots `17` and `36` hit real hardware with zero out-of-range accesses past page 8. `gpu-init-probe` v22 expands `--real-mmio` (`j gp-mmio`) to all 13 static `sgx`/`sapt` MMIO slots (`17, 31, 33, 34, 36, 37, 38, 39, 40, 42, 48, 50, 53`, 32 real hardware pages with `pa_off` support for `slot 53` `0x2300023d00`) and replaces the unused `0x87` kick on `GFX1` with G17 `ep 0x21` messages `0x0086000000000000` and `0x0083000000000011`. In `gpu-init-probe` v22 cold-boot `j gp-mmio` (`IMG_2915`/`IMG_2916`, `mmio=REAL(13 sgx)`), **all 13 static `sgx`/`sapt` MMIO slots (`32` real hardware pages) passed cleanly through `INIT`, `BARRIER_ACK`, `DC_Init` (`0x15`/`0x2a`/`0x3c`), and `post-0x3c ring`** with zero `MMU_FSTS`/`SAPT_ERR` faults, zero crashes on `GFX` (`CPU_STS=0x6e`, `DevCtrl CH1A0: GFX(r=2, m=2, w=2)`, `EXTRA_B0_GFX +0xe718=0x1`, unwritten `0xef` crashlog), `IOMAP_DUMMY=52` (`slots={0:1, 11:2, 20:2, 46:24, 58:23}`), and `IOMAP_SINK=4` (`slots={20:2, 23:1, 24:1}`); on `GFX1`, `ep 0x21` `0x0086000000000000` woke `GFX1` `task=2` (`CLHE v771`, `PC=0xfffffc000002b29c`, `ESR=0xfffffc0096000004`, `FAR=0x4ad0`, `x0=0x0`, `x1=0x86000000000000`), confirming `0x86` encodes a 44-bit FWVA in bits `[43:0]` like `0x81 INIT` (and crashed on NULL before `0x0083000000000011` ran). `gpu-init-probe` v23 (`656` pages / `10.25 MiB`) adds a 256 KiB UAT-mapped `BUF_86` region, sends `0x0083000000000011` before `(0x86 << 48) | (BUF_86_FWVA & ((1 << 44) - 1))` + a `post-0x86` `0x84` doorbell on `GFX1` (with `--no-kick-86` opt-out). In `gpu-init-probe` v23 cold-boot `j gp-mmio` (`IMG_2917`/`IMG_2918`, `mmio=REAL(13 sgx)`), all 13 static `sgx`/`sapt` MMIO slots remained clean (`MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, `GFX(r=2,m=2,w=2)` zero crashes, `IOMAP_DUMMY=52`, `IOMAP_SINK=4`, `53/61` unchanged subregions), `GFX1` accepted `0x0083000000000011` with zero crashes (`gfx1_r=0`, confirming `0x83|0x11` is not `GFX1` `DevCtrl`), and `(0x86 << 48) | BUF_86_FWVA` (`0x00860c2000978000`) hit the exact same `GFX1` `CLHE v771` Data Abort (`FAR=0x4ad0`, `x0=0x0`, `BUF_86` untouched), proving `x0=0` originates from NULL `INIT_GFX1 + 0xb0` (whereas `INIT_GFX + 0xb0 = EXTRA_B0_GFX` is populated). `gpu-init-probe` v24 (`664` pages / `10.38 MiB`) begins **Stage 6** on `GFX` by removing the `GFX1` `0x83`/`0x86` probes, allocating an 8-page (128 KiB) `CMDQ_CL` region (`CommandQueueInfo` + pointers + ring + job_list + gpu_buf + gpu_context), enqueuing a Compute `RunCmdQueueMsg` on `GFX` `CL_0` (`CH_RING_GFX` slot 2) with `0x0083000000000002`, and testing `0x86(BUF_86)` on `GFX` afterwards (opt-out flags `--no-tx-cl`, `--no-kick-86`). In `gpu-init-probe` v24 cold-boot `j gp-mmio` (`IMG_2921`/`IMG_2922`, `mmio=REAL(13 sgx)`), **BOTH `GFX` (`r=2, m=2, w=2`) AND `GFX1` (`r=1, m=1, w=1`) AND `CL0` (`r=1, m=1, w=1`) AND all 13 static `sgx`/`sapt` MMIO slots completed with ZERO crashes (`rx=2 crash=[]`)**, both `CPU_STS=0x6e`, `MMU_FSTS=0`, `MMU_FADR=0`, `SAPT_ERR=0x0000010d`, unwritten `0xef` crashlogs, `EXTRA_B0_GFX +0xe71c=1` (completing the inter-ASC sync flag), `REG_B_GFX +0x32c=1 / +0x344=0xabcdabcd`, `HWD_GFX1_481 +0x30/+0x78/+0x122e0=1`, `IOMAP_DUMMY=53` (`+1` write in slot 20), and `IOMAP_SINK=5` (`51/62` unchanged subregions). `gpu-init-probe` v25 orders `GFX 0x86(BUF_86)` BEFORE `TX CL_0` (logging `gfx1_r`, `e71c`, `rb344` right before `TX CL_0`) and populates `CMDQ_CL` (`CommandQueuePointers` `cpu_wptr=1`/`rb_size=0x100`, `GPUContextData`, `EventControl`, `WorkCommandCP`, and a minimal 20-byte `MicroSequence` `Write32Cmd(CMDQ_CL + 0x1C800, 0x1337C0DE)` + `EndCmd`) to submit `head=1` on `CL_0`. In `gpu-init-probe` v25 cold-boot `j gp-mmio` (`IMG_2923`/`IMG_2924`, `mmio=REAL(13 sgx)`), `gfx1_r=0, e71c=0, rb344=0x0` after `GFX 0x86(BUF_86)` proved `0x86` was a no-op and **`TX CL_0` (`0x0083000000000002`) alone woke `GFX1` (`GFX1(r=1,m=1,w=1)`), set `EXTRA_B0_GFX +0xe71c=1`, wrote `REG_B_GFX +0x32c=1 / +0x344=0xabcdabcd`, updated `HWD_GFX1_481 +0x30/+0x78/+0x122e0=1`, and executed `CL0(r=1,m=1,w=1)`** with zero crashes (`rx=2 crash=[]`, both `CPU_STS=0x6e`, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, `IOMAP_DUMMY=53`, `IOMAP_SINK=5`), while `CMDQ_CL` remained untouched. `gpu-init-probe` v26 moves `GFX 0x86` behind opt-in `--kick-86` and sequentially probes up to 4 `TX CL_0` ring slots (`s0` packed `t=2`, `s1` post-wake `t=2`, `s2` 8B-aligned `t=2`, `s3` 8B-aligned `t=0`), stopping immediately if `CMDQ_CL` changes. In `gpu-init-probe` v26 cold-boot `j gp-mmio` (`IMG_2925`/`IMG_2926`, `mmio=REAL(13 sgx)`), `s0`/`s1` (`addr@+0x04`) left `CMDQ_CL` untouched (`cl0_r=2`), while **`s2` (`align8 t=2` with 8B-aligned `cmdqueue_addr` at `+0x08`) entered the G17 Compute dispatcher (`CL0(r=2,m=3,w=3)`, `FWSTS_GFX +0x8=0x100000000`)**, hitting `CLHE v771` (`PC=0xfffffc0000013b30`, `FAR=0x0`, `Ccst[task=2]: 0x13b30 <- 0x271d4 <- 0x29c14 <- 0x24e30 <- 0x2be88`) with zero `MMU_FSTS`/`SAPT_ERR` faults and `GFX1` crash-free (`unwritten 0xef`), confirming G17 `CommandQueueInfo` shifts the priority/mask/context fields by `-8` bytes (`+0x30` mask, `+0x98` `gpu_context_addr`). `gpu-init-probe` v27 updates `CMDQ_CL` Page 0 to the G17 `-8B` layout (`+0x24=-1`, `+0x30` mask, `+0x98` `gpu_context_addr` + `+0xa0/+0xa8` fallbacks), narrows `TX CL_0` to 3 slots (`s0 wake t=2`, `s1 align8 t=2`, `s2 align8 t=0`), and prints `x8..x11` in `parse_clhe_crashlog()`. In `gpu-init-probe` v27 cold-boot `j gp-mmio` (`IMG_2927`/`IMG_2928`, `mmio=REAL(13 sgx)`), the new `x8..x11` crash register dump (`x8=CH_STATE_GFX[CL_0]`, `x9=REG_B_GFX`, `x10=CH_RING_GFX[CL_0]+0x30`, `x11=2`, `x5=2`, and `x3=0x9c->0x0` between `v26` and `v27`) proved the G17 TX ring entry stride is **`0x18` (24 bytes)** rather than `0x40`, with the queue pointer at `+0x00`, `type=2` at `+0x10`, and `u16` flags at `+0x16` (explaining why slot 2 read `0` at `+0x30` -> `x0=0` and `FAR=0`). `gpu-init-probe` v28 sets `TX_RING_STRIDE = 0x18` and writes 24-byte `RunCmdQueueMsg` entries (`cmdq_va` at `+0x00`, `head=1` at `+0x08`, `ev=0` at `+0x0c`, `type=2` at `+0x10`, `new=1` at `+0x14`) directly into `CL_0` slots 0/1. In `gpu-init-probe` v28 cold-boot `j gp-mmio` (`IMG_2929`/`IMG_2930`, `mmio=REAL(13 sgx)`), `TX CL_0` slot 0 immediately dispatched `CMDQ_CL` on the very first slot (`x10 = CH_RING_GFX[CL_0]+0x00`, `x11 = 0x2`, `CL0(r=0,m=1,w=1)`) while `GFX1` cleanly completed `DC_Init` (`r=1,m=1,w=1`, `HWD_GFX1_481 chg=3`, `EXTRA_B0_GFX +0xe718=0x100000001`, `REG_B_GFX +0x340=0xabcdabcd00000000`, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`), and `GFX` `Crg8` (`PC=0xfffffc0000013b30`, `ESR=0x96000004`, **`FAR=0x1`**, `x0=0x1`, `x1=0x1`, `x3=0x0`, `x5=0x2`) proved the exact 24-byte (`0x18`) G17 `TX` ring entry layout: `+0x00..+0x07` (`u32, u32`), **`+0x08` (`u64` pointer loaded into `x0`)**, **`+0x10` (`u32` type `2` loaded into `x5`)**, `+0x14` (`u16` `new=1`), and `+0x16` (`u16` loaded into `x3`). `gpu-init-probe` v29 places `va["CMDQ_CL"]` at `+0x08` (`2` at `+0x10`, `1` at `+0x14`) across three progressive slots (`s0`/`s1`/`s2`) and adds a compact `CMDQ_CL` summary (`chg` + `magic@+0x1c800`) to Section 6. In `gpu-init-probe` v29 cold-boot `j gp-mmio` (`IMG_2931`/`IMG_2932`, `mmio=REAL(13 sgx)`), **`GFX` passed `PC=0xfffffc0000013b30` and actually read `CMDQ_CL` Page 0 (`CommandQueueInfo`)**, advancing through `0x13b30..0x13b88` (`LR=0xfffffc0000013b8c`) into the cache-maintenance helper **`PC=0xfffffc0000048370`** (`x4=0x40`, `x0=x9=0xfffffc28009c6100`, `x1=0x1f00`, `x8=0xfffffc28009c8000`) and hitting `ESR=0x96000146` (CM=1 Level 2 Translation Fault) at **`FAR=0xfffffc28009c6100`**, while `GFX1` remained crash-free (`unwritten 0xef`), `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, and all 13 static `sgx`/`sapt` MMIO slots stayed clean. This proved two things on hardware: (1) G17 firmware reads `CMDQ_CL` via the `+32 GiB` (`1 << 35`, `SHARED_L2[1024..2047]`) UAT alias window for cache maintenance (`0xfffffc28009c6100 = (CMDQ_CL | (1 << 35)) + 0x6100`), and (2) `CommandQueueInfo` spans 32 KiB (`Pages 0..1`, `+0x6100..+0x7fff`). `gpu-init-probe` v30 mirrors `SHARED_L2[0..30]` into `SHARED_L2[1024..1054]` (mapped and cleaned up symmetrically) and expands `CMDQ_CL` to 9 pages (`665` RAM pages total) so `CommandQueueInfo` occupies `Pages 0..1` (`+0x0000..+0x7fff`) while `CommandQueuePointers`..`MicroSequence` sit cleanly at `Pages 2..8` (`+0x8000..+0x23fff`). In `gpu-init-probe` v30 cold-boot `j gp-mmio` (`IMG_2933`/`IMG_2934`, `mmio=REAL(13 sgx)`), **`SHARED_L2[1024..1054]` completely cleared the L2 fault (`SHARED_L2 nz=62 chg=62`), `GFX` made its first-ever firmware writes into `CMDQ_CL` (`chg=2 | +0x18=0x1009d4000, +0x8030=0x1`, setting `CommandQueueInfo +0x1c=1` and `CommandQueuePointers +0x30=1`), dequeued `rb[0]`, and entered `WorkCommandCP`** (`Ccst[task=2]: 0x48370 <- 0x12ad4 <- 0x13c10 <- 0x271d4 <- 0x29c14 <- 0x24e30`) while `GFX1` remained crash-free (`unwritten 0xef`), `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, and all 13 `sgx`/`sapt` MMIO slots stayed clean; `Crg8` (`PC=0xfffffc0000048370`, `LR=0xfffffc0000012ad8`, `ESR=0x96000144`, `FAR=0x9d900000000000`, `x1=0xc8`) proved that G17 `CommandQueueInfo +0x18/+0x1c` holds `u32` fields (no 4th pointer) and G17 `WorkCommandCP` reads 8-byte-aligned `event_control_addr` (size `0xc8`) at **`+0x010`** rather than `+0x014`. `gpu-init-probe` v31 clears `CommandQueueInfo +0x18` and moves `WorkCommandCP` `event_control_addr` to `+0x010` (`+0x004` = `u32(1)`). In `gpu-init-probe` v31 cold-boot `j gp-mmio` (`IMG_2935`/`IMG_2936`, `mmio=REAL(13 sgx)`), **`GFX` cleanly completed the `Notifier` cache invalidation (`0x12ad4 -> 0x48370`)**, wrote clean `CMDQ_CL` updates (`+0x18=0x100000000`, `+0x8030=0x1`), and advanced to `0x12c10 -> 0x193ac` with `x0=0x2` (Compute pipe), `x1=0xfffffc20009d0000` (`Page 4` `NotifierList`/`JobList` via `CommandQueueInfo + 0x10`), `x2=0xfffffc20009d9000` (`Notifier`), and `x3=0x0`, hitting a null circular `ListHead` read (`x8=0x0`, `FAR=0x8`, `ESR=0x96000004`) while `GFX1` stayed crash-free (`unwritten 0xef`), `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, and all 13 `sgx`/`sapt` MMIO slots remained clean. `gpu-init-probe` v32 initializes `CMDQ_CL` `Page 4` (`+0x10000`) as a self-linked empty circular `ListHead` (`next=prev=Page 4`) and expands `CMDQ_CL` console change samples to 5 offsets. In `gpu-init-probe` v32 cold-boot `j gp-mmio` (`IMG_2937`/`IMG_2938`, `mmio=REAL(13 sgx)`), `GFX` passed `PC=0xfffffc00000193ac` and advanced `+0x24` bytes to **`PC=0xfffffc00000193d0`** (`LR=0x12c14`, `ESR=0x96000004`, `FAR=0x8`, `x8=0x0`, `x9=0x0`, **`x10=0xff630000`**, `x11=0x1`), while `CMDQ_CL` stayed clean (`+0x18=0x100000000`, `+0x8030=0x1`), `GFX1` crash-free (`unwritten 0xef`), `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, and all 13 `sgx`/`sapt` MMIO slots remained clean; `x10 = (0 - 0x009d0000) & 0xffffffff` proved `Page 4` `+0x00` was dereferenced as a pointer to a sub-struct whose `+0x08` holds a `u32` counter, and `+0x10/+0x18` on `Page 4` were still zero (`x8=x9=0`). `gpu-init-probe` v33 populates `Page 4` `+0x00/+0x08/+0x10/+0x18` with four distinct clean zeroed sub-struct targets (`+0x10100..+0x10400`). In `gpu-init-probe` v33 cold-boot `j gp-mmio` (`IMG_2939`/`IMG_2940`, `mmio=REAL(13 sgx)`), `GFX` passed `PC=0xfffffc00000193ac` and stopped 1 instruction later at **`PC=0xfffffc00000193b0`** (`FAR=0x0`, `x8=0x0`, `x9=0xfffffc20009d9100`, `x10=0x1`, `CMDQ_CL +0x18=0x100000000, +0x8030=0x1`, `GFX1` crash-free, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, all 13 `sgx`/`sapt` MMIO slots clean). Together with v31 (`0x193ac, FAR=0x8`) and v32 (`0x193d0, FAR=0x8, x10=0xff630000`), this completed the exact 2-level pointer chain in `0x193ac..0x193b0`: `Page 4 +0x00 -> pA`, `pA +0x08 -> pB`, `*(u32*)(pB +0x00)`. `gpu-init-probe` v34 wires `pA` (`+0x10100`) `+0x08 -> pB` (`+0x10200`, clean zeroed `u32` at `+0x00`) and populates `pA +0x10/+0x18` and `Page 4 +0x08/+0x10/+0x18` with clean zeroed targets (`+0x10300..+0x10700`). In `gpu-init-probe` v34 cold-boot `j gp-mmio` (`IMG_2941`/`IMG_2942`, `mmio=REAL(13 sgx)`), `GFX` hit the exact same **`PC=0xfffffc00000193b0` (`FAR=0x0`, `x8=0x0`)** even though `pA +0x08` was populated (and unlike v32 where `Page 4 +0x08` was non-zero), proving mathematically that `0x193a8` reads **`Page 4 +0x08` (`pC`)** rather than `Page 4 +0x00` (`pA`), and `0x193ac` reads **`pC +0x08`** (`pB_clean`), while `CMDQ_CL`, `GFX1`, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, and all 13 `sgx`/`sapt` MMIO slots remained clean. `gpu-init-probe` v35 wires `pC` (`+0x10300`) `+0x08 -> pB_clean` (`+0x10800`, clean zeroed `u32` at `+0x00`) and `pC +0x10/+0x18 -> +0x10900/+0x10a00`. In `gpu-init-probe` v35 cold-boot `j gp-mmio` (`IMG_2943`/`IMG_2944`, `mmio=REAL(13 sgx)`), **BOTH `GFX` and `GFX1` completed the full `CL_0` Compute queue submission with ZERO crashes (`rx=2 crash=[]`, both crashlogs `unwritten (0xef fill)`, both `CPU_STS=0x6e`, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, all 13 `sgx`/`sapt` MMIO slots clean, `50/62` unchanged subregions)**: `DevCtrl CH1A0: GFX(r=2, m=2, w=2) GFX1(r=1, m=1, w=1) CL0(r=1, m=1, w=1)`, `CH_STATE_GFX +0x400=0x1/+0x410=0x1`, and **`CMDQ_CL` updated with 8 firmware writes (`chg=8`)** including `CommandQueueInfo +0x1c=1`, `CommandQueuePointers.gpu_rptr=1` (`+0x8000=0x1`) and `+0x8030=0x1`, `Page 4 +0x00=0xfffffc20009d9000` (`Notifier`), and `pA +0xa0=0xfffffc20009d9098` (`Notifier + 0x98`), while `magic@+0x20800` remained `0` (so `MicroSequence` did not execute yet). `gpu-init-probe` v36 raises the `CMDQ_CL` console change limit from `5` to `16`, prints all `s0` changes (`after s0: chg=... magic=...`), and if `magic@+0x20800` is still `0`, follows up with `s1` (`head=1` kick) and `s2` (`rb[1]` `tag=2` `WorkCommand` at `CMDQ_CL + 0x1D000`). In `gpu-init-probe` v36 cold-boot `j gp-mmio` (`IMG_2945`/`IMG_2947`/`IMG_2950`, `mmio=REAL(13 sgx)`), **all 3 slots (`CL0(r=3,m=3,w=3)`) completed with ZERO crashes (`rx=2 crash=[]`, both crashlogs `unwritten 0xef`, `CPU_STS=0x6e`, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`, all 13 `sgx`/`sapt` MMIO slots clean)**, and revealed all 8 `CMDQ_CL` writes from `s0` (`tag=3`): `CommandQueueInfo +0x1c=1`, `gpu_rptr=1` (`+0x8000`), `+0x8030=1`, `Page 4 +0x00=Notifier`, `pA +0xa0=Notifier+0x98`, `Notifier +0x94=1`, `Notifier +0x98=pA`, and `Notifier +0xa0=Page 4`; `s1` made no additional writes, and `s2` (`tag=2`) cleanly bumped `CommandQueueInfo +0x1c=2`, `gpu_rptr=2`, and `+0x8030=2` without launching `MicroSequence`. `gpu-init-probe` v37 sequentially probes `CL_PROBE_TAGS = (0, 1, 4, 5, 6, 7)` on `CL_0` (`write_work_cmd_slot()` + compact wrapped console diff lines) to identify which `WorkCommand` tag executes `WorkCommandCP` / `MicroSequence`. In `gpu-init-probe` v37 cold-boot `j gp-mmio` (2026-12-04, `mmio=REAL(13 sgx)`), `tag=0` (`s0`) completed cleanly with the same 8 `CMDQ_CL` writes as `tag=3` in v36 (`cl0_r=1`, `rptr=1`, `magic=0`), showing those writes are generic queue bookkeeping, while **`tag=1` (`s1`, `WorkCommand` at `CMDQ_CL + 0x1C800`) crashed `GFX`** (`CPU_STS=0x6c`, `CL0(r=1, m=2, w=2)`, `GFX1` clean, `MMU_FSTS=0`, `SAPT_ERR=0x0000010d`) in the cache-maintenance helper `PC=0xfffffc0000048370` called from a new site **`LR=0xfffffc0000012b7c`** (`Ccst: 0x48370 <- 0x12b78 <- 0x13c10 <- 0x271d4`) with `x0=0`, `x1=0xc8`, `x19=` the slot-1 `WorkCommand`, `x20=CMDQ_CL`, `x22=wc+0x8ce`: the tag at `+0x000` selects a different handler, which loads another `0xc8`-byte object pointer (not `+0x010`) from the command, and the `tag=1` command extends past `0x800`. Tags `4..7` were not reached. `gpu-init-probe` v38 copies the `GFX` firmware image (VA `0xfffffc0000000000`, up to 2 MiB, via its private TTBR1; code starts at PA `0x10001180000`) to `/root/gfx-fw.bin` before `INIT` for offline disassembly of `0x12b78`/`0x13c10`, and reorders `CL_PROBE_TAGS = (0, 4, 5, 6, 7, 1)`.
 6. **Kernel `drm/asahi` G17 backend + Mesa G17 support.**
+
+## Comparison with Gravity Linux's G17G drm-shim (2026-12-05)
+
+Reference: `ADevWithAnIdea/m1n1`, branch `PUBLIC_m5_drm_shim_27.3` (commit `72ab8fd`, GPL-2.0-only). It is a from-source firmware driver for the base M5 (T8142, G17G), and it targets the same firmware build we load (macOS 27.3 beta 26C5035r, `mBoot-20457.60.65.0.1`). It runs over the m1n1 proxy without a macOS guest. A local read-only checkout is in `work/ext/gravity-m1n1` (git-ignored). Key files are under `proxyclient/m1n1/drm_shim/`: `g17g_boot.py`, `g17g_defaults.py`, `g17g_initdata.py`, `g17g.py`, `g17g_compute.py`, `g17g_submit.py`, `g17g_runtime.py`, and `drm-shim/SUBMISSION_FLOW.md`.
+
+**Same as our probe**
+- Cold boot is the same:
+  - two ASCs (`gfx-asc`, `gfx1-asc`), with the shared region split in halves;
+  - handoff `PPL_MAGIC`, UAT `L0_OFF = 42`, levels (36, 25, 14);
+  - `MSG_INITDATA 0x81` on ep 0x20 for both, then the `0x09` acks.
+- Main config (our REG_B) has a channel table at `+0x20`: 17 entries of 0x20 bytes (three state pointers and a ring).
+  - Index 12 (`+0x1a0`) is a service ring of 0x40-byte records. This is our DevCtrl CH1A0, rung with `0x0084000000000011`.
+  - The secondary (GFX1) uses channels from 12 on.
+- Main config `+0x4c0` = 0x15 (primary) / 0x2a (secondary): our DC_Init types.
+- HWDATA register array at `+0x640` (60 records of 0x28) = our io_mappings. Chip id at `+0xfb0`.
+- Event-ring region records: 4 × 0x20 at `+0x2734` on 27.3. macOS fills them with 0x800 entries of 0x40 bytes.
+- Doorbell `0x83 | n` on ep 0x21 seems to kick channel `n - 2`:
+  - compute = channel 8, `0x008300000000000a`;
+  - render = channels 6/7, `…08`;
+  - our TX CL_0 `…02` = channel 0.
+
+**The KSM path is the same mechanism.** The items of a compute submission correspond to what we built by disassembly:
+- Selector 15 (0xC0 bytes, `build_compute_optional`) = our tag 15 (queue registration):
+  - `+0x08`/`+0x10` = context low/high;
+  - `+0x18` = queue index, `+0x1a` = first-queue flag;
+  - `+0x1e = 2`, `+0x22 = 2` (pipe 2 = compute), `+0x32 = 1`, `+0x3e` = submission ordinal;
+  - `+0x36` = shared control, `+0x4a` = channel control, `+0x5a` = token 0x119;
+  - `+0x76..+0x85` = 0xff.
+- Selector 14 (0x40 bytes) = our tag 14 (event/kick): `+0x04 = 0x10000 | qi`, `+0x08 = group << 8 | generation`, `+0x10 = 0x200`.
+- Selector 3 = the compute descriptor: 0x1000 bytes, 40 registers of 0x0c from `+0x40`, CDM command stream pointer.
+- The per-command "queue context" page holds 256 records of 0x200 bytes. This is the KSM kick ring (our HWQ). A work entry is:
+  - `+0x00 = 0x1000000000000004 + (qi << 42) + 4 * index`;
+  - `+0x10` = descriptor, `+0x18` = queue record (0x80 bytes);
+  - `+0x20 = 0xFFFF080000000001`, `+0x28 = qi << 40 | index`;
+  - `+0x138 = 2`, `+0x150/+0x158` = descriptor locators;
+  - **`+0x178 = 0x003FFFFFFFFFFFFF`** — the value `sgx+0x211e0` holds before our kick;
+  - `+0x180 = 1`.
+  This explains v62: the event the GPU wrote probably carries the entry's `+0x10/+0x18` as `+0x30/+0x38` (descriptor / 0x78-byte read of the queue record). Ours were 0.
+- Submission (`g17g_runtime.prepare_firmware`, `g17g_compute`):
+  - write the queue record: pointer block, item ring `[15, 3, 14]` (0x500 entries), job list, channel control, generation 0x119;
+  - write the channel-8 ring slot (0x18 bytes: 0, queue address, `2`, `0x01000000 | limit | qi << 16`; bit 24 = first registration, limit 3);
+  - set the state write pointer, then ring `0x008300000000000a`.
+- First compute also sends service records:
+  - opcode 0x15 ×3 (slot 0 is in initdata and consumed at the 0x89 barrier);
+  - opcode 0x1a pairs (0,1), (0,2), (1,1), (1,2), (2,1), (2,2), one per `0x84` kick;
+  - an opcode-0x20 object for class-2 support.
+- Completion: a 0x48-byte report `(1,1,0,0)` (fault `(4,0,0,0xffffffff)`), a stamp of `0x100`, start/end timestamps.
+
+**Different on G17X (ours)**
+- HWDATA size is 0x3ef4 on G17G versus 0x2850 on ours, so the perf tables and later offsets move.
+- The root version words for 27.3 on G17G are `(0x04c0, 0x83a0, 0x6339, 0x0c8b)`. Ours are `(0x04c0, 0x8728, 0x4339, 0x0c8e)`, taken from the G17X kext; this needs checking against kext 26C5035r.
+- Addresses, the io_mappings PAs, and the context-1 layout are T8142-specific. Their first compute maps about 1739 context-1 pages plus global/post-control pages from `g17g_backend.py`.
+
+**Porting plan**
+1. Fix the KSM work entry: `+0x178 = 0x3FFFFFFFFFFFFF`, `+0x180 = 1`, `+0x20 = 0xFFFF080000000001`, and `+0x10/+0x18` pointing at mapped descriptor/queue-record pages. Check that the event no longer crashes GFX.
+2. Use the proper path: a channel-8 queue record and item ring carrying selector 15 (empty transport), then `[15, 3, 14]` with an empty CDM. Use doorbell `…0a`.
+3. Port the compute descriptor, context-1 VM and report/stamp checks, adapting the addresses to our G17X layout.
+
+Licensing: code copied from the shim stays GPL-2.0 with attribution. Nothing from their tree is committed here.
+
+## GPU identity registers (2026-12-06)
+
+Read on Linux with `j gp-info` (`work/agx-local/t6050_profile.py`, which applies Gravity's `g17g_info` decode without the T8142 gate):
+
+| Field | T6050 (this machine) | T8142 (Gravity's qualified value) |
+|---|---|---|
+| `sgx+0xd04000` version | `0x0b041100`: family 0xb, variant 0x4, revision 0x11 | family 0xb, variant 0x2, revision 0x20 |
+| `sgx+0xd04010` counts | `0x0011040a`: 1 die, 4 clusters, 10 core slots per cluster | 1 die, 1 cluster, 10 cores |
+| enabled cores (`sgx+0xe01500..`) | 8 per cluster, 32 in total (matches `system_profiler`) | 10 |
+| CNTFRQ_EL0 | 1 GHz | 1 GHz |
+
+- The core mask uses a stride of the per-cluster slot count (10 bits). This is the 32-core M5 Max bin, so each cluster's mask is sparse.
+- Bit 20 of the counts register is set. Gravity does not decode it, and its meaning is still unknown.
+
+## G17X InitData in Gravity's firmware VA layout (2026-12-06)
+
+`work/agx-local/g17x_initdata.py` builds the seed pages and firmware-root recipe for T6050 in the Gravity backend's VA layout. It was checked offline against this machine's macOS InitData dump; only offsets were compared, no values.
+
+- **Layout matches G17G except for a few places.** HWDATA bytes 0x0..0x1088 match Gravity's G17G constants with no shift, and chip id sits at +0xFB0. The header addresses and the register-record VA scheme are the same. From that point on, the G17X tail is 8 bytes later than G17G 27.3: region records at +0x273C, buffer addresses at +0x27D8/+0x27E0. macOS on G17X places objects at the same firmware VAs as on T8142.
+- **New pointer at +0xFA0.** On G17X, HWDATA +0xFA0 points to `0xFFFFFC20001C8000`; on G17G it is 0.
+- **Larger +0x481 object.** The secondary main config's +0x481 object is 0x12728 bytes on G17X, versus about 0x7180 on G17G. It no longer fits between the address-array objects, so it is moved to `0xFFFFFC20C0A00000`.
+- **Probe perf block is wrong.** `gpu-init-probe`'s ADT-derived perf block (v50 and later) differs from what the kext writes in four places: the SRAM table (+0x1524), the scale table (+0x1964), and both relative tables (+0x19E4, +0x1A28). The probe writes a single percent table at +0x1A24, offset by 4. The backend now uses the kext's block from the dump by default.
+- **Recipe size.** The recipe has 613 RAM pages and 181 I/O pages; G17G has 608 and 58.
+
+## Boot runs through the Gravity runtime (2026-12-06)
+
+Two attempts to boot the GPU firmware through Gravity's `G17GBootRuntime` with G17X InitData both hung the whole machine before any ASC was started.
+
+- **Run 1:** Gravity's I/O recipe maps every register record as one contiguous range. Register slot 20 (AFR, `0x2303000000`) is addressed by the firmware as four 0x40000 instances back to back, but they sit 0x200000 apart physically. It is now mapped piecewise. This is the same mistake the probe made in v44 and fixed in v47.
+- **Run 2:** the local transport emulated the TLB flush that Gravity issues while it builds page tables (`tlbi`) by writing `UAT_TLB_INV` at sgx `+0xD08030`, before the GPU power domain was on. Any sgx MMIO access with the domain off hangs the SoC. The emulated flush is now skipped while the domain is off (read from PMGR `PS_GFX`, which is safe), and one full invalidate is issued right after power-on.
+- **Logs after a hang.** The run log is `fsync`'ed per line, yet nothing written after boot survived the forced power-off. The journal shows the transaction that created the log with its descriptor and data blocks but no commit block, and nothing after it. Data that `sync` reported as written was still in the SSD's cache. The likely cause is that the NVMe queue reports write-through, so the kernel never issues Flush. `gp-boot` now prints the queue's `write_cache`/`fua` and switches it to write back for the session. `work/tools/read-linux-log.py` overlays committed jbd2 transactions (read only) and has a `--journal-info` mode for this kind of check.
+- **Run 3: both ASCs acknowledge INITDATA.** With the TLB fix (v3), Gravity's `G17GBootRuntime` with G17X InitData brings up both GPU ASCs: management protocol 12, IOP/AP power 0x20, crash/fw/doorbell endpoints started, and `INITDATA` answered with `0x0009000000000000` by primary and secondary, with no fault events, 0.55 s after the transport starts. The NVMe queue already reported write-back with FUA, so the log lost in run 2 was dropped by the SSD despite Flush. After a hang, the screen remains the reliable record.
+
+## First compute through the Gravity runtime (2026-12-06, prepared)
+
+`t6050_boot.py compute` runs Gravity's reference first compute after the boot: a Metal-compiled shader adds 64 floats into a 16 KiB output page, and the result is checked against the expected values. The local transport replaces the two target-side asm helpers that path uses (output-word read and range gather) with plain reads, since the pool is cacheable RAM and the GPU is coherent with it. Offline, every stage up to the first firmware reply fits the G17X recipe with no page conflicts. The firmware objects, post-control constants and service records come from G17G (one cluster), so a firmware crash or GPU fault on G17X (four clusters) is possible. Either would show up in the log.
 
 ## First compute (2026-12-06)
 

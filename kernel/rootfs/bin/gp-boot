@@ -1,0 +1,35 @@
+#!/bin/sh
+# agx-local step 3: GPU firmware boot through Gravity's G17GBootRuntime with G17X InitData.
+# Run as: j gp-boot            (full boot to both INITDATA ACKs; reboot before running it again)
+#         j gp-boot prepare    (build and map everything, no power-on, no ASC start)
+#         j gp-boot power      (prepare + GPU power-on, no ASC start)
+#         j gp-boot compute    (boot, then Gravity's first compute: 64 floats into a 16 KiB page)
+# Extra options go to t6050_boot.py, e.g. j gp-boot boot --sparse gravity
+# Run on a fresh boot, before gp-mmio: the firmware cannot be booted twice.
+# Every line is printed and fsync'ed to the log, so the last line survives a freeze.
+OUT=/root/agx-boot.log
+D=/mnt/esp/j714c/agx
+CMD=${1:-boot}
+[ $# -gt 0 ] && shift
+rm -f "$OUT"
+# Durability: a forced power-off after a SoC hang lost everything sync/fsync had "written"
+# (jbd2 commit block missing). If the queue reports write-through, the kernel never sends
+# NVMe Flush, so the data stays in the SSD cache. Switch to write back for this boot only
+# (sysfs, not persistent) so sync/fsync issue Flush (the driver allows Flush).
+Q=/sys/block/nvme0n1/queue
+WC0="$(cat $Q/write_cache 2>/dev/null)"
+[ "$WC0" = "write through" ] && echo "write back" > $Q/write_cache 2>/dev/null
+WC="write_cache: '$WC0' -> '$(cat $Q/write_cache 2>/dev/null)', fua $(cat $Q/fua 2>/dev/null)"
+# 32 MiB hugetlb pages (16 KiB kernel): the pool needs 2, reserve 4
+echo 4 > /proc/sys/vm/nr_hugepages 2>/dev/null
+echo "hugepages: $(grep -E 'HugePages_(Total|Free)|Hugepagesize' /proc/meminfo | tr -s ' ' | tr '\n' ' ')" | tee "$OUT"
+echo "$WC" | tee -a "$OUT"
+sync
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$D:$D/pylib" GRAVITY_PROXYCLIENT="$D/pylib" \
+  AGX_INITDATA_DIR=/mnt/esp/j714c/agx-initdata \
+  python3 "$D/t6050_boot.py" "$CMD" --trace --log "$OUT" "$@"
+rc=$?
+echo "rc=$rc" >> "$OUT"
+sync
+echo "saved: $OUT (rc=$rc)"
+exit "$rc"

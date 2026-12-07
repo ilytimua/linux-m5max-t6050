@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""G17 UAT page-table + dual-ASC ep 0x20 InitData + Barrier Ack + DC_Init + TX CL_0 probe v48 for t6050.
+"""G17 UAT page-table + dual-ASC ep 0x20 InitData + Barrier Ack + DC_Init + TX CL_0 probe v69 for t6050.
 
 Boots both gfx-asc and gfx1-asc through RTKit HELLO/EPMAP/START_EP(1,32,33)
 first without touching gfx-shared-region, inspects pg00/pg16 to confirm L1[2]
@@ -73,6 +73,144 @@ KSM register access in G17::AGXArmFenderChinook::disableDynamicFenderGating (sgx
 the GPC performance state sgx+0xe01000 & 0xf. The AGX snapshots now include these Fender
 registers (u32: +0xd06030, +0xe01000, +0xe01010, +0xe01014), and before the tag-14 doorbell
 the probe sets bit 2 of sgx+0xd06030 like the driver (kept set; --no-fender-hold = v47).
+v49: v48 showed sgx+0xd06030 = 0x6 already at power-on (reset default) and the GPC perf state
++0xe01000 = 0 throughout. G17::AGXFenderCommon::init sets "Fender power enabled" and calls
+enableDynamicFenderGating (sgx+0xd06030 &= ~6), so the driver's resting state is 0. Right after
+the PMGR power-on the probe now does the same (--fender=gate, default); --fender=hold = v48,
+--fender=off = v47.
+v50: v49 ruled Fender gating out; the GPC perf state stays 0 because the firmware has no
+perf-state table: HWDATA_0 +0x10e0..+0x1a63 were all zero. On t6050 the accelerator flags
+acc+0x500..0x507 select no state subset and no CS/AFR domain, so only the main GPU table is
+used: AGXAccelerator::start builds it from the sgx ADT props gpu-num-perf-states (+1),
+perf-state-table-count, perf-states and perf-states-sram, and
+AGXFirmware::initPowerAndPerformanceData copies it into HWDATA_0: +0x10e0 = count-1,
++0x10e4 MHz[16], +0x1124 volt[16][16], +0x1524 sram[16][16], +0x1a24 f32 percent table.
+The probe now reads this machine's ADT at run time (debugfs j714c_smp/adt, else /chosen
+j714c,adt via /dev/mem, or --adt FILE) and fills these fields; the values are only written
+to InitData, never logged. --no-perf-tables = v49.
+v51: v50 changed nothing: the firmware's ep 0x20 INIT handler also copies ~105 HWDATA_0 config
+scalars (+0xfb0..+0x10c8, +0x265c..+0x2824) that were zero. The probe now sets the ones whose
+t6050 value is fixed by the kext (AGXFirmware/AGXArmFirmware::initFirmwareData, setupConfig):
+driver constants and the PI_300 feature-flag bits of acc+0x6b8. --no-hwd0-config = v50.
+v52: with v51 the GFX firmware crashed right after tag 15 (data abort, FAR=0xe00, PC 0x9d94):
++0xff0 (copied to the firmware's G[0x109db0]) is the period of a call to 0x9ff4 -> 0x9d54,
+which reads the u64 pointer at HWDATA_0 +0x27d8 and then +0xe00 of it; it was 0. The kext
+fills this area from [acc+0x520]+0x28 (another shared buffer). The probe now points +0x27d8 at
+a new zeroed 4-page region HWD_27D8, so its changes show what the firmware writes there.
+v53: v52 ran without a crash: the GFX firmware's periodic power/stats task now writes type-0x13
+samples (stride 0x48) into the stats RX channel CH1F0 about every 0x5e00 ticks and rings the RX
+doorbell (ep 0x20 0x0042...) each time; with nobody reading, the ring filled at w=255 and the 64
+doorbells ended the receive loop early. The probe now acts as the host: on every RX doorbell it
+counts the stats message types and sets read = write on all RX channels; doorbells no longer
+count toward the 64-message limit, and it keeps receiving 1.5 s after the last tag. --no-rx-drain = v52.
+v54: v53 drained 2020 type-0x13 samples and 2 of a new type 0x20 from CH1F0 (10 doorbells; the
+firmware rings only now and then), GFX CPU_STS went back to 0x6e (v52's 0x4e = stuck on the full
+ring), GPU power unchanged. The drain now keeps raw copies (0x48 bytes) of the first 0x13 entry
+and of up to 8 entries of any other type, with the time since the receive loop started.
+v55: the core-config guess was wrong: acc+0x114a0.. lie in AGFDPEPPTConfigData, which
+populateDPEPPTConfigData only zeroes on G17X, so those HWDATA_0 fields are 0 on macOS too.
+But comparing the firmware INIT handler's load widths with the kext's stores shows that from
+kext buf0 +0x2728 on the firmware layout is 4 bytes later (u64 +0x2734 <- kext +0x2730, bytes
++0x2828/9 <- kext +0x2824/5; the KSM completion queues the kext's populateKSMCompletionQueue
+writes at +0x273c are the probe's rings at +0x2740; +0x27d8 <- kext +0x27d4). The two v51 fields
+there move: 1 to +0x27ec (was +0x27e8), {1, 0} to +0x281c (was +0x2818).
+v56: the 4-byte shift is a kext version difference (27.3 inserts u32 +0x2720 = acc+0x284 * 1000),
+and a dtrace dump of the live InitData of macOS 27.3 (work/tools/agx-initdata-dump.d) shows the
+probe differs in three places. (1) io_mappings: +0x18 is the window's offset from sgx for sgx
+regions, +0x20 = 2 for almost every slot, +0x10/+0x14 = total/element size, and macOS maps real
+regions outside sgx (slots 0, 3, 4, 9, 10, 11, 12, 14, 15) plus sgx slots 18, 22, 44, 52, 58;
+slot 50 (sapt) is empty. --iomap macos (default) builds exactly that table, all slots real MMIO
+(--iomap-dummy SLOTS keeps some on RAM dummies; --iomap legacy = v55). (2) HWD_GFX1_481 (the
+kext's 0x12728-byte buffer at REG_B_GFX1+0x481) is full of power configuration in macOS but was
+empty here. (3) ~30 HWDATA_0 fields (+0x0..+0x27 constants, +0xfa8 = 0x8000, core masks
++0x2668/+0x2670, +0x1040, +0x268c, the initPowerAndPerformanceData tables, +0x2720..) were zero.
+Those values are per machine, so they are not embedded here: --template DIR (default
+/mnt/esp/j714c/agx-initdata) holds this machine's dump (hwdata0.bin, hwd_gfx1_481.bin; never in
+git), and the probe overlays the kext-written HWDATA_0 ranges and the whole GFX1 buffer from it,
+keeping its own pointers (+0x28, +0xfa0, +0x27d8/+0x27e0 -> HWD_27D8 +0x8000 / +0, GFX1 +0x8284).
++0x30 = 0 and +0x1010 = 0 as in macOS. --no-template = v55 data.
+v57: v56 crashed GFX1 right after the barrier (data abort, FAR = macOS VA 0xfffffc20c07d80d8):
+the GFX1 buffer holds a second macOS pointer, u64 +0x11a4c (4-byte aligned, missed by the 8-byte
+scan), to a buffer the firmware reads at +0xd8. It now points to a zeroed probe buffer
+(HWD_G1_11A4C, 8 pages), and every template range is scanned at 4-byte steps for GPU/kernel
+pointers: known ones are replaced, unknown ones zeroed and logged.
+v58: with the template GFX1 consumes its own DC_Init (CH1A0 r=1), so the type-0x3c companion
+for GFX is not needed and was skipped - but the skip left its timestamp unset and stopped the
+chain there (no recheck ring, no kick 0x86, no TX CL_0 tags 15/14; v57 ran out on the deadline
+right after DC_Init). The skip now starts the next step's timer, so the rest of the sequence runs.
+v59: v58 ran tags 15 and 14, but no KSM slot was programmed (sgx+0x21008 = 0, +0x21208 stays 7).
+Tag 15 writes the slot only when G[0x109e1c] == 0; INIT copies that flag from HWDATA_0 +0x2730
+(kext: bit acc+0x11671), and the macOS template has 1 there (firmware inserts notifiers, the host
+programs KSM). --hwd0-2730 (default 0) overrides it after the template, so tag 15 programs the slot
+again while the rest of the macOS data (GPC perf state 1) stays. --hwd0-2730 template = v58.
+v60: v59 programmed the KSM slot (sgx+0x21008 = HWQ, +0x21208 7->4 after tag 14, first RX doorbell
+after it) and the GPU itself then faulted: MMU_FSTS = ...b619 (valid, reason 4 = no access, read),
+MMU_FADR << 6 = HWQ +0x280. All regions were mapped firmware-only (OS=1 AP=1 UXN=1 PXN=0: FW RW,
+GPU none per m1n1 hw/uat.py). HWQ and EVRING (the GPU reads the queue and writes events) are now
+mapped FW+GPU RW (OS=1 AP=0 UXN=1 PXN=1, as m1n1 maps shared GPU/FW buffers). --gpu-pte none = v59.
+v61: in v60 the GPU got past HWQ (after tag 14: +0x21030 = 1, +0x211f0 = 1, +0xc020 = 0x80b, +0xc120 = 1)
+and faulted again: MMU_FSTS ...a111 (reason 0 = unmapped, read, level 2), MMU_FADR = 0 (a NULL pointer).
+The default HWQ entry is now "canary": the NOP with every u64 that is not a known non-pointer field
+(+0x08, +0x128..+0x178, +0x188..+0x1f8) set to a distinct unmapped VA 0xca_0000_0000 | offset << 16.
+If the GPU dereferences one of them, MMU_FADR << 6 names the field (decoded in section 6).
+--hwq-entry nop = v60.
+v62: v61 faulted exactly like v60 (address 0), so the NULL does not come from entry 0. But v59's
+first GPU access was HWQ +0x280 = entry 1 (+0x80), and sgx+0x21010's low field is 1 before the
+kick and 2 after: the queue starts at timestamp/index 1, so the GPU ran the all-zero entry 1.
+--hwq-index auto (default) reads sgx+0x21010 before tag 14 and writes the entry at index
+(low 40 bits & 0xff) with that timestamp, keeping entry 0 as well. --hwq-index 0 = v61;
+--hwq-index fill writes NOP entries with ts = index into all 256 slots.
+v63: v62 confirmed it. The GPU ran entry 1 with no MMU fault: sgx+0x21168 (event ring 0 write counter)
+0->0x10000, +0x21020 0->1, and +0x211e0 took the canary of entry +0x178. The GPU then wrote an event to
+EVRING ring 0 (+0x00 = 0x0001000000000034: queue 0, HWQ index 1; +0x10/+0x28 = timestamps), and GFX
+crashed in the event handler (0xf16c -> 0xc22c: event +0x30 = stamp pointer, +0x38 = 0x78-byte record;
+both 0 -> dc civac on NULL, ESR 0x96000144). The kext's encodeNOPKickEntry writes +0x178 = 0, clears
+the low byte of +0x148 and the low 50 bits of +0x150..+0x16f, and fills the 4-u64 payload at
++0x128..+0x140. --hwq-entry canary (default) now follows it: canaries only in the payload, the rest 0.
+--hwq-entry canary-all = v62.
+v64: Gravity Linux's G17G drm-shim (ADevWithAnIdea/m1n1 PUBLIC_m5_drm_shim_27.3, GPL-2.0, same firmware
+26C5035r) shows the per-command KSM ring record of a real compute job: +0x00 = ts<<2 | qi<<42 | prio<<59
+(type 0 = work), +0x10 = descriptor (selector-3 item), +0x18 = queue record, +0x20 = 0xFFFF080000000001,
++0x28 = qi<<40 | parent ts, +0x138 = 2, +0x150/+0x158 = descriptor locators, +0x178 = 0x003FFFFFFFFFFFFF,
++0x180 = 1. Firmware 0xc22c takes event +0x30 as that item (u32 selector at +0) and +0x38 as the queue
+record, which is why v62's pointer-less event crashed GFX. v64 rings the slot once per entry of
+--hwq-plan (v64 default nop,work; v65 default work): "nop" = the kext's NOP (as v63), "work" = the record above with
++0x10 -> KSM_DESC (selector 3, rest 0) and +0x18 -> KSM_QREC (zero). MMU_FSTS/FADR are logged after
+every kick. --hwq-plan nop = v63.
+
+v65: v64 crashed GFX on the very first (NOP) kick, exactly as v62. The event handler (0xf16c ->
+0xc22c) takes the event at the EVRING entry, and event +0x30/+0x38 match the work record's
++0x10 (item, u32 selector at +0) / +0x18 (0x78-byte queue record): the KSM copies them, so a kick
+with +0x10/+0x18 = 0 always crashes. Default plan is now "work" only, and KSM_QREC gets the drm-shim
+numeric words (+0x20, priority family +0x28..+0x3c for HWQ_B_RAW, +0x40 = generation<<32 | ~0);
+its pointer fields stay 0 so a crash names the field the firmware needs next.
+
+v66: v65 ran the work record without a crash, then the GPU faulted (read, level 2, unit 0xd8,
+context 0) at 0x7200340040. The work record locators +0x150/+0x158 hold (VA >> 5) of the
+descriptor's low alias (0x39001a002 << 5 = 0x7200340040, +0x760 for the second); the drm-shim
+maps the descriptor there (COMPUTE_DESCRIPTOR_LOW). Context 0 TTBR0 was an empty L1, so v66 adds
+a TTB0 L2 + L3 and maps the KSM_DESC page at 0x7200340000 (FW+GPU RW). --desc-alias none = v65.
+
+v67: v66 cleared the 0x7200340040 fault; the GPU then read NULL (unit 0xd0), as the zero
+descriptor gave a zero register program (+0x40, 40 x (u32 reg, u64 value)) and so a zero CDM base.
+v67 fills the descriptor in the drm-shim selector-3 layout (context 0) with an empty compute job:
+the register program points the CDM at a stream holding only the terminator (0x40000000), and
+resource / robustness / scratch at zero pages, all aliased in TTB0 next to the descriptor.
+Firmware-side pointers (scheduler, dispatch A/B, status A/B, shared control, zero page) go to a
+zeroed FW+GPU RW page. --desc-fill zero = v66.
+
+v68: v67's empty job completed on the GPU (no MMU fault, EVRING event with +0x30/+0x38 =
+KSM_DESC/KSM_QREC); the firmware then crashed at 0x1e2e4 (from 0xca3c) on x0 = u64 descriptor
++0xFAC = 0xc800000000000000. That u64 overlaps the two low bytes of shared control (+0xFB2): the
+drm-shim's shared support is 64 KiB aligned, so +0xFAC reads 0 and 0x1e2c0 returns at once. v68 puts
+shared control in its own zeroed, 64 KiB-aligned FW+GPU RW page (KSM_SHR).
+
+v69: v68 got past +0xFAC; the firmware filled the scheduler record (KSM_AUX) and then read
+queue record +0x10 at 0x18d20 (AGFAcceleratorProcessTimeStampQueue): NULL + 0x14. In the drm-shim
+the queue record holds +0x00 pointer block (zero page), +0x10 job list (zero page: the firmware
+stops at its u64 +0 == 0) and +0x70 channel control (queue aux: +0 = 0x1000000ffff, +0x20 =
+0x2000000000000, +0x30 = 0xff000000). v69 gives KSM_QREC those three pages; +0x08 item ring stays 0.
+--qrec-fill none = v68.
 """
 import argparse
 import ctypes
@@ -150,6 +288,13 @@ SHARED_REGION_PAGES = 32  # 0x80000 / 0x4000: pg00..pg15 GFX, pg16..pg31 GFX1
 PTE_FW_RW = 0x00C000000000074B
 # OS=1, UXN=1, PXN=0, AF=1, SH=3 (Inner), AP=1, AttrIndex=1 (Device nGnRnE), TYPE=1, VALID=1
 PTE_FW_MMIO = 0x00C0000000000747
+# v60: OS=1, UXN=1, PXN=1, AF=1, SH=3, AP=0, AttrIndex=2 (Shared): firmware RW and GPU RW (m1n1 hw/uat.py)
+PTE_GPU_FW_RW = 0x00E000000000070B
+GPU_PTE_REGIONS = {
+    "none": (),
+    "hwq": ("HWQ", "EVRING", "KSM_DESC", "KSM_QREC", "KSM_CDM", "KSM_RES", "KSM_ROB", "KSM_SCR", "KSM_AUX", "KSM_SHR", "KSM_PTRS", "KSM_JOB", "KSM_QAUX"),
+    "ksm": ("HWQ", "EVRING", "KSM_DESC", "KSM_QREC", "KSM_CDM", "KSM_RES", "KSM_ROB", "KSM_SCR", "KSM_AUX", "KSM_SHR", "KSM_PTRS", "KSM_JOB", "KSM_QAUX", "CMDQ_CL"),
+}
 SGX_ID_PA = 0x2300D04000
 SGX_COREMASK_PA = 0x2300E00000
 REAL_MMIO_SLOTS = {
@@ -184,6 +329,67 @@ SLOT_PIECES = {
     20: (0x40000, [(0x2303000000 + i * 0x200000, 0x40000) for i in range(4)]),
     24: (0x10000, [(0x2300EC0000, 0x40000)]),
 }
+# v56: io_mappings exactly as the macOS 27.3 driver fills HWDATA_0 +0x640 (dtrace dump of the live
+# InitData): slot -> (PA, +0x10 total size, +0x14 element size, +0x18, +0x20). +0x18 is the window's
+# offset from sgx (0x2300000000) for sgx regions, 0 otherwise. PA 0 = empty slot that still carries
+# +0x20 = 2. Slots not listed stay all zero (1, 13, 16, 19, 21, 28-30, 41, 49-51, 56, 57, 59).
+MACOS_IOMAP = {
+    0: (0x280414000, 0x4000, 0x4000, 0, 2),
+    2: (0, 0, 0, 0, 2),
+    3: (0x2220104000, 0x90000, 0x18000, 0, 2),
+    4: (0x280468000, 0x4000, 0x4000, 0, 0),
+    5: (0, 0, 0, 0, 2),
+    6: (0, 0, 0, 0, 2),
+    7: (0, 0, 0, 0, 2),
+    8: (0, 0, 0, 0, 2),
+    9: (0x284250000, 0x4000, 0x4000, 0, 2),  # pmp0 reg[3] / mcc
+    10: (0x284240000, 0x4000, 0x4000, 0, 0),  # mcc
+    11: (0x284258000, 0x4000, 0x4000, 0, 2),
+    12: (0x50965C000, 0x4000, 0x4000, 0, 2),
+    14: (0x2380300000, 0x8000, 0x8000, 0, 0),
+    15: (0x28CDC0000, 0x24000, 0x24000, 0, 2),  # aon-ptd
+    17: (0x2300000000, 0x21500, 0x21500, 0, 2),  # sgx_main
+    18: (0x2300EB4000, 0x4000, 0x4000, 0, 2),
+    20: (0x2303000000, 0x100000, 0x40000, 0, 2),  # AFRRegs x4 (SLOT_PIECES)
+    22: (0x2301000000, 0x8000, 0x8000, 0, 2),
+    23: (0x2300F00000, 0x10000, 0x10000, 0, 2),  # AFR_DVFM
+    24: (0x2300EC0000, 0x40000, 0x10000, 0, 2),  # MGPU_DVFM x4
+    25: (0, 0, 0, 0, 2),
+    26: (0, 0, 0, 0, 2),
+    27: (0, 0, 0, 0, 2),
+    31: (0x2300D04000, 0x8000, 0x8000, 0xD04000, 2),  # sgx_id_uat
+    32: (0, 0, 0, 0, 2),
+    33: (0x2300D50000, 0x10000, 0x10000, 0xD50000, 2),
+    34: (0x2300D10000, 0x4000, 0x4000, 0xD10000, 2),
+    35: (0, 0, 0, 0, 2),
+    36: (0x2300D40000, 0x4000, 0x4000, 0xD40000, 2),
+    37: (0x2300D60000, 0x20000, 0x20000, 0xD60000, 2),
+    38: (0x2300D44000, 0x4000, 0x4000, 0xD44000, 2),
+    39: (0x2300D4C000, 0x200, 0x200, 0xD4C000, 2),
+    40: (0x2300E00000, 0x4000, 0x4000, 0xE00000, 2),  # sgx_coremask
+    42: (0x2300E40000, 0x4000, 0x4000, 0xE40000, 2),
+    43: (0, 0, 0, 0, 2),
+    44: (0x2300E08000, 0x10000, 0x8000, 0, 2),
+    45: (0, 0, 0, 0, 2),
+    46: (0x2300E33800, 0x4000, 0x4000, 0, 2),  # ThrottleStatisticCounters
+    47: (0, 0, 0, 0, 2),
+    48: (0x2300E60000, 0x58, 0x58, 0xE60000, 2),
+    52: (0x2300E48000, 0x8000, 0x8000, 0, 2),
+    53: (0x2300023D00, 0x200, 0x200, 0x23D00, 2),  # sgx_main_hi
+    54: (0, 0, 0, 0, 2),
+    55: (0, 0, 0, 0, 2),
+    58: (0x2300E73800, 0x4000, 0x4000, 0, 2),
+}
+# v56: this machine's InitData from macOS (dtrace dump; per-machine values, never in git).
+TEMPLATE_DIR_DEFAULT = "/mnt/esp/j714c/agx-initdata"
+TEMPLATE_FILES = {"hwdata0": ("hwdata0.bin", 0x2850), "gfx1_481": ("hwd_gfx1_481.bin", 0x12728)}
+# HWDATA_0 ranges the kext writes and the probe takes from the template (pointers excluded:
+# +0x28 HWD_28, +0xfa0 HWD_FA0, io_mappings +0x640.., KSM queues +0x2740.., +0x27d8/+0x27e0).
+HWD0_TEMPLATE_RANGES = ((0x0, 0x28), (0xFA8, 0xFB0), (0xFB0, 0x2740), (0x27C0, 0x27D8), (0x27E8, 0x2850))
+HWD_27D8_SUB = 0x8000  # macOS: +0x27d8 = (+0x27e0 buffer) + 0x8000
+GFX1_481_PTR_OFF = 0x8284
+# v57: pointers inside the GFX1 template buffer -> probe region (u64, 4-byte aligned offsets)
+GFX1_481_TEMPLATE_PTRS = {0x8284: "HWD_481_SUB", 0x11A4C: "HWD_G1_11A4C"}
 # --power-peek: (PA, label) read as u32 from Linux after the run; offsets the firmware wrote in v43.
 POWER_PEEK = (
     (0x2303000000, "AFR0+0x0"),
@@ -230,8 +436,60 @@ HWQ_KICK_N = 1  # set from --hwq-kick
 # event flag mask; u64 +0x20 = valid-parents mask, +0x28 = 32 parent entries (ts | qid << 40);
 # +0x128..+0x147 = payload (4 x u64); +0x180 = parent dependency types (2 bits each)
 HWQ_ENTRY_STRIDE = 0x200
-HWQ_ENTRY_KIND = "nop"  # set from --hwq-entry
+HWQ_ENTRY_KIND = "canary"  # set from --hwq-entry (v61 default)
+HWQ_CANARY_BASE = 0xCA_0000_0000  # v61: unmapped low-half VA; | entry offset << 16
+HWQ_CANARY_OFFS_ALL = (0x08,) + tuple(range(0x128, 0x180, 8)) + tuple(range(0x188, 0x200, 8))  # v61/v62
+HWQ_CANARY_OFFS_PAYLOAD = (0x128, 0x130, 0x138, 0x140)  # v63: payload only (kext encodeNOPKickEntry)
+HWQ_CANARY_OFFS = HWQ_CANARY_OFFS_PAYLOAD
 HWQ_TS0 = 0  # timestamp of entry 0 (ring index 0, wrap 0)
+HWQ_INDEX_MODE = "auto"  # v62: set from --hwq-index
+HWQ_KICK_PLAN = ("work",)  # v64: one tag-14 kick per entry kind; set from --hwq-plan
+# v66: the descriptor's low (TTBR0) alias, as the G17G drm-shim COMPUTE_DESCRIPTOR_LOW; the work record
+# locators at +0x150/+0x158 encode (alias + 0x40) >> 5 and (alias + 0x760) >> 5.
+KSM_DESC_LOW_VA = 0x7200340000
+DESC_ALIAS = "low"  # set from --desc-alias
+DESC_FILL = "gravity"  # v67: set from --desc-fill
+# v67: TTB0 (context 0) aliases: (VA, region, alias count). One L3 table covers 0x7200000000..+32 MiB.
+KSM_LOW_MAP = (
+    (KSM_DESC_LOW_VA, "KSM_DESC", 1),
+    (0x7200344000, "KSM_CDM", 1),
+    (0x7200348000, "KSM_RES", 1),
+    (0x720034C000, "KSM_ROB", 1),
+    (0x7200350000, "KSM_SCR", 8),
+)
+KSM_CDM_TERMINATOR = 0x40000000
+KSM_DISPATCH_IDENTITY = 0x000000C8010000D1
+KSM_AUX_OFFS = {"scheduler": 0x000, "dispatch_a": 0x100, "dispatch_b": 0x200, "status_a": 0x300,
+                "status_b": 0x400, "shared_control": 0x800, "zero_page": 0x1000}
+KSM_WORK_W20 = 0xFFFF080000000001
+KSM_WORK_W138 = 2
+KSM_WORK_LOCATORS = (0x000128039001A002, 0x000020039001A03B)  # +0x150/+0x158 (G17G, descriptor delta 0)
+KSM_WORK_W178 = 0x003FFFFFFFFFFFFF
+KSM_WORK_W180 = 1
+KSM_DESC_SELECTOR = 3
+# v65: G17G drm-shim queue-record numeric words (GPL-2.0, ADevWithAnIdea/m1n1 g17g.py / g17g_compute.py)
+KSM_QREC_W20 = 0xFFFFFFFF00000000
+KSM_QREC_PRIO = {0: (0, 0, 0xFFFFFFFFFFFF0000, 1, 1), 1: (1, 1, 0xFFFFFFFF00000000, 0, 0),
+                 2: (2, 2, 0xFFFF000000000000, 0, 2), 3: (3, 3, 0, 0, 3)}
+KSM_QREC_GENERATION = 0x119
+QREC_FILL = "gravity"  # v69: set from --qrec-fill
+KSM_QAUX_WORDS = ((0x00, 0x1000000FFFF), (0x20, 0x2000000000000), (0x30, 0xFF000000))  # drm-shim queue_aux
+
+
+def ksm_qrec_bytes(prio=None, va=None):
+    """v65: 0x80-byte queue record behind a work record +0x18 (pointers left 0)."""
+    prio = HWQ_B_RAW & 3 if prio is None else prio
+    q = bytearray(0x80)
+    struct.pack_into("<Q", q, 0x20, KSM_QREC_W20)
+    pr, mirror, mask, mode, sel = KSM_QREC_PRIO[prio]
+    struct.pack_into("<IIQII", q, 0x28, pr, mirror, mask, mode, sel)
+    struct.pack_into("<Q", q, 0x40, (KSM_QREC_GENERATION << 32) | 0xFFFFFFFF)
+    if QREC_FILL == "gravity" and va is not None:
+        struct.pack_into("<Q", q, 0x00, va["KSM_PTRS"])
+        struct.pack_into("<Q", q, 0x10, va["KSM_JOB"])
+        struct.pack_into("<Q", q, 0x70, va["KSM_QAUX"])
+    return bytes(q)
+HWQ_RING_ENTRIES = 256
 AGX_BASE_PA = 0x2300000000
 # AGX registers the firmware itself reads (no 0xc0f0/0xc0f8: 0xc0f8 is read-to-pop)
 AGX_PEEK_OFFS = (
@@ -243,7 +501,59 @@ AGX_PEEK_OFFS = (
 # v48: Fender registers (u32, sgx-relative) from G17::AGXArmFenderChinook / AGXFenderCommon
 FENDER_GATING_OFF = 0xD06030  # bit 2 set = dynamic Fender gating disabled (driver, around KSM access)
 FENDER_PEEK32_OFFS = (FENDER_GATING_OFF, 0xE01000, 0xE01010, 0xE01014)  # +0xe01000 & 0xf = GPC perf state
-FENDER_HOLD = True
+FENDER_MODE = "gate"  # v49: gate = enable dynamic gating at power-on; hold = v48; off = v47
+# v50: main GPU perf-state table (AGXAccelerator::start -> AGXFirmware::initPowerAndPerformanceData).
+# Values come from this machine's ADT at run time (per-machine calibration: never embedded here).
+ADT_DEBUGFS = "/sys/kernel/debug/j714c_smp/adt"
+ADT_CHOSEN_PROP = "/proc/device-tree/chosen/j714c,adt"
+ADT_SGX_PATH = "arm-io/sgx"
+PERF_MAX = 16  # states and tables per domain in the kext's table
+HWD0_PERF_COUNT = 0x10E0  # u32 = nstates - 1   (AGXFirmware::setupConfig, [fw+0xf18])
+HWD0_PERF_FREQ = 0x10E4  # u32[16] MHz
+HWD0_PERF_VOLT = 0x1124  # u32[16 states][16 tables], row stride 0x40
+HWD0_PERF_SRAM = 0x1524  # u32[16][16] SRAM voltages, same layout
+HWD0_PERF_PCT = 0x1A24  # f32[16]: (f[i] - f[idx0]) * 100 / (f[n-1] - f[idx0]), last = 100.0
+# v51: HWDATA_0 config scalars the firmware's ep 0x20 INIT handler reads, as the kext's
+# AGXFirmware::initFirmwareData / AGXArmFirmware::initFirmwareData / setupConfig write them.
+# Only fields whose value is fixed for t6050 (driver constants, chip feature-flag bits of
+# acc+0x6b8 = PI_300 configureDevice) are set; fields from accelerator state stay zero.
+HWD0_CONFIG = (
+    (0xFC4, "<I", 1),  # acc+0x6b8 bit 8
+    (0xFDC, "<I", 1),  # bit 10 (PI_300)
+    (0xFE4, "<I", 1),
+    (0xFEC, "<I", 24000),
+    (0xFF0, "<I", 1),  # 1 unless a debug flag selects 200
+    (0xFFC, "<I", 1),
+    (0x1000, "<II", 1, 1),
+    (0x1020, "<I", 31),
+    (0x104C, "<IIII", 0, 1, 1, 0),
+    (0x2664, "<I", 6),  # bits 6, 7 -> 4 | 2
+    (0x2694, "<I", 1),
+    (0x26B8, "<I", 1),  # bit 36
+    (0x26BC, "<I", 1),
+    (0x26C0, "<I", 1),  # bit 37
+    (0x26C8, "<II", 1, 1),
+    (0x26D0, "<I", 1),  # bit 7
+    (0x26D8, "<Q", 0xFFFFFFFFFFFFFFFF),
+    (0x26E0, "<QQ", 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF),
+    (0x26F0, "<QQ", 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF),
+    (0x2700, "<Q", 0xFFFFFFFFFFFFFFFF),
+    (0x271C, "<I", 150),
+    # v55: from kext buf0 +0x2728 on, the firmware's offsets are kext + 4 (proven by the INIT
+    # handler: u64 +0x2734 <- kext u64 +0x2730, bytes +0x2828/9 <- kext bytes +0x2824/5, KSM
+    # completion queues +0x2740 <- kext +0x273c, pointer +0x27d8 <- kext +0x27d4).
+    (0x27E8, "<II", 1, 1),  # v56: macOS has 1 at both +0x27e8 and +0x27ec
+    (0x2818 + 4, "<II", 1, 0),  # kext +0x2818 = {1, 0} (v51-v54: fw +0x2818)
+)
+RX_CHANNELS = ("CH1C0", "CH1D0", "CH1E0", "CH1F0")  # REG_B +0x1c0.. : event, fwlog, ktrace, stats
+STATS_MSG_STRIDE = 0x48  # v52: CH1F0 entries every 0x48 bytes, u32 type at +0 (0x13), timestamp at +4
+STATS_RING_COUNT = 256  # v52: the firmware stopped at w=255 with nobody reading
+RX_DOORBELL_TYPE = 0x2  # ep 0x20 msg0 0x0042... = RX doorbell (Asahi MSG_RX_DOORBELL)
+RX_DOORBELL_LOG_MAX = 4
+RX_SAMPLE_MAX = 8  # v54: raw copies of stats entries of a type other than 0x13 (plus the first 0x13)
+STATS_TYPE_PERIODIC = 0x13
+POST_TAG_WAIT_S = 1.5  # v53: keep receiving after the last tag (v52: 0.25 s)
+HWD0_27D8_OFF = 0x27D8  # v52: u64 GPU VA; the firmware's periodic call (period +0xff0) dereferences it
 FW_VA_BASE = 0xFFFFFC0000000000  # ASC firmware image base (private TTBR1)
 FW_DUMP_MAX_PAGES = 128  # 2 MiB, the window walk_asc_ttbr1() accepts
 FW_DUMP_DEFAULT = "/root/gfx-fw.bin"
@@ -355,7 +665,23 @@ RAM_REGION_SPEC = [
     ("CMDQ_CL", 9),
     ("EVRING", 4),  # v40: GPU -> firmware event rings, one 16 KiB page per ring
     ("HWQ", 8),  # v40: KSM kick queue ring of slot HWQ_SLOT (v42: 256 entries x 0x200 B)
+    ("HWD_27D8", 4),  # v52: buffer behind HWDATA_0 +0x27d8 (fw 0x9d54 reads +0xe00 of it)
+    ("HWD_G1_11A4C", 8),  # v57: buffer behind HWD_GFX1_481 +0x11a4c (macOS 0x20000 apart from the KSM rings)
+    ("KSM_DESC", 1),  # v64: item behind a KSM work record +0x10 (selector 3 at +0)
+    ("KSM_QREC", 1),  # v64: queue record behind a KSM work record +0x18
+    ("TTB0_L2", 1),  # v66: context 0 TTBR0 L2 table for the descriptor low alias
+    ("TTB0_L3", 1),  # v66: context 0 TTBR0 L3 table for the descriptor low alias
+    ("KSM_CDM", 1),  # v67: CDM control stream (terminator only)
+    ("KSM_RES", 1),  # v67: compute resource table (zero)
+    ("KSM_ROB", 1),  # v67: robustness record (zero)
+    ("KSM_SCR", 1),  # v67: scratch (zero; aliased 8x in TTB0)
+    ("KSM_AUX", 1),  # v67: firmware-side descriptor pointers (zero)
+    ("KSM_SHR", 1),  # v68: shared control, 64 KiB aligned (descriptor +0xFAC must read 0)
+    ("KSM_PTRS", 1),  # v69: queue record +0x00 pointer block (zero)
+    ("KSM_JOB", 1),  # v69: queue record +0x10 job list (zero)
+    ("KSM_QAUX", 1),  # v69: queue record +0x70 channel control
 ]
+REGION_SLOT_ALIGN = {"KSM_SHR": 4}  # v68: L3 slot multiple (4 x 16 KiB = 64 KiB)
 
 
 def build_ram_regions():
@@ -365,6 +691,8 @@ def build_ram_regions():
     next_slot = 4  # leaves slots 2..3 as guard after INIT_GFX (0) and INIT_GFX1 (1)
     used_slots = {L3_INIT_GFX, L3_INIT_GFX1}
     for name, n_pages in RAM_REGION_SPEC:
+        align = REGION_SLOT_ALIGN.get(name, 1)
+        next_slot = -(-next_slot // align) * align
         l3_slot = next_slot
         for p in range(n_pages):
             slot = l3_slot + p
@@ -948,17 +1276,256 @@ def parse_mmio_slots(spec):
     return tuple(sorted(set(slots)))
 
 
+def adt_parse_nodes(buf):
+    """Binary ADT -> {path: {prop: bytes}}; root "", children "arm-io", "arm-io/sgx", ..."""
+    out = {}
+
+    def parse_node(off, parent):
+        nprops, nchildren = struct.unpack_from("<II", buf, off)
+        off += 8
+        props = {}
+        for _ in range(nprops):
+            name = buf[off : off + 32].split(b"\0", 1)[0].decode("latin-1")
+            size = struct.unpack_from("<I", buf, off + 32)[0] & 0x7FFFFFFF
+            props[name] = buf[off + 36 : off + 36 + size]
+            off += 36 + ((size + 3) & ~3)
+        name = props.get("name", b"").split(b"\0", 1)[0].decode("latin-1")
+        path = "" if parent is None else (parent + "/" + name if parent else name)
+        out[path] = props
+        for _ in range(nchildren):
+            off = parse_node(off, path)
+        return off
+
+    parse_node(0, None)
+    return out
+
+
+def read_adt(devmem, log, adt_file=None):
+    """v50: this machine's ADT: --adt FILE, else debugfs blob, else /chosen j714c,adt via /dev/mem."""
+    if adt_file:
+        with open(adt_file, "rb") as f:
+            return f.read(), "file"
+    if not os.path.exists(ADT_DEBUGFS) and not os.path.ismount("/sys/kernel/debug"):
+        rc = os.system("mount -t debugfs none /sys/kernel/debug 2>/dev/null")
+        log.write(f"  ADT: mounted debugfs (rc={rc})")
+    try:
+        with open(ADT_DEBUGFS, "rb") as f:
+            data = f.read()
+        if data:
+            return data, "debugfs"
+    except OSError as e:
+        log.write(f"  ADT: {ADT_DEBUGFS}: {e.strerror}")
+    with open(ADT_CHOSEN_PROP, "rb") as f:
+        pa, size = struct.unpack(">QQ", f.read(16))
+    if not size or size > 0x400000:
+        raise OSError(errno.EINVAL, "bad /chosen j714c,adt size")
+    pg = devmem.page_size
+    base = pa & ~(pg - 1)
+    raw = b"".join(devmem.read_page_bytes(a) for a in range(base, pa + size, pg))
+    return raw[pa - base : pa - base + size], "devmem"
+
+
+def build_perf_table(sgx):
+    """v50: the kext's main table T (= D, acc+0x500..0x507 have no state selection on t6050).
+    perf-states / perf-states-sram: table-major, then state; entry = {u32 Hz, u32 voltage}."""
+    nstates = struct.unpack_from("<I", sgx["gpu-num-perf-states"])[0] + 1
+    ntables = struct.unpack_from("<I", sgx["perf-state-table-count"])[0]
+    if not (1 <= nstates <= PERF_MAX and 1 <= ntables <= PERF_MAX):
+        raise ValueError(f"perf table shape {nstates}x{ntables} out of range")
+    freq = [0] * PERF_MAX
+    volt = [[0] * PERF_MAX for _ in range(PERF_MAX)]
+    sram = [[0] * PERF_MAX for _ in range(PERF_MAX)]
+    for prop, dst in (("perf-states", volt), ("perf-states-sram", sram)):
+        data = sgx.get(prop)
+        if data is None:
+            if prop == "perf-states":
+                raise ValueError("no perf-states in sgx")
+            continue
+        if len(data) < nstates * ntables * 8:
+            raise ValueError(f"{prop}: {len(data)} bytes < {nstates}x{ntables}x8")
+        for t in range(ntables):
+            for st in range(nstates):
+                hz, v = struct.unpack_from("<II", data, (t * nstates + st) * 8)
+                freq[st] = hz
+                dst[st][t] = v
+        for st in range(nstates):
+            for t in range(PERF_MAX):
+                if dst[st][t] == 0:
+                    dst[st][t] = dst[st][0]
+    return {"nstates": nstates, "ntables": ntables, "freq": freq, "volt": volt, "sram": sram}
+
+
+def perf_hwdata0_bytes(perf):
+    """v50: HWDATA_0 +0x10e0..+0x1a63 as AGXFirmware::initPowerAndPerformanceData writes it."""
+    n = perf["nstates"]
+    freq = perf["freq"]
+    blob = bytearray(HWD0_PERF_PCT + 0x40 - HWD0_PERF_COUNT)
+
+    def put32(off, val):
+        struct.pack_into("<I", blob, off - HWD0_PERF_COUNT, val & 0xFFFFFFFF)
+
+    put32(HWD0_PERF_COUNT, n - 1)
+    for st in range(PERF_MAX):
+        put32(HWD0_PERF_FREQ + st * 4, (freq[st] * 0x431BDE83) >> 50)  # Hz -> MHz like the kext
+        for t in range(PERF_MAX):
+            put32(HWD0_PERF_VOLT + st * 0x40 + t * 4, perf["volt"][st][t])
+            put32(HWD0_PERF_SRAM + st * 0x40 + t * 4, perf["sram"][st][t])
+    idx0 = 0  # buf4 (HWD_GFX1_481) +0xb94 / 100, still 0
+    f0, fmax = freq[idx0], freq[n - 1]
+    for i in range(idx0, n - 1):
+        pct = (freq[i] - f0) * 100.0 / (fmax - f0) if fmax != f0 else 0.0
+        struct.pack_into("<f", blob, HWD0_PERF_PCT - HWD0_PERF_COUNT + i * 4, pct)
+    struct.pack_into("<f", blob, HWD0_PERF_PCT - HWD0_PERF_COUNT + (n - 1) * 4, 100.0)
+    return bytes(blob)
+
+
+def load_perf_table(devmem, log, adt_file=None):
+    raw, src = read_adt(devmem, log, adt_file)
+    nodes = adt_parse_nodes(raw)
+    if ADT_SGX_PATH not in nodes:
+        raise ValueError(f"no {ADT_SGX_PATH} node in the ADT ({src})")
+    perf = build_perf_table(nodes[ADT_SGX_PATH])
+    perf["source"] = src
+    log.write(
+        f"  PERF: ADT from {src} ({len(raw)} bytes): {perf['nstates']} states x {perf['ntables']} tables, "
+        f"sram={'yes' if 'perf-states-sram' in nodes[ADT_SGX_PATH] else 'no'} (values not logged)"
+    )
+    return perf
+
+
+def load_template(log, tdir):
+    """Read this machine's macOS InitData dump (TEMPLATE_FILES) from tdir; None if absent."""
+    out = {}
+    for key, (name, size) in TEMPLATE_FILES.items():
+        path = os.path.join(tdir, name)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            log.write(f"  TEMPLATE: cannot read {path}: {e.strerror}; running without the template (= v55 data)")
+            return None
+        if len(data) != size:
+            log.write(f"  TEMPLATE: {path} is {len(data):#x} bytes, want {size:#x}; running without the template")
+            return None
+        out[key] = data
+    log.write(f"  TEMPLATE: {tdir}: " + ", ".join(f"{n} {len(out[k]):#x}" for k, (n, _) in TEMPLATE_FILES.items()))
+    return out
+
+
+def parse_iomap_dummy(spec):
+    """Parse --iomap-dummy: comma-separated MACOS_IOMAP slots that have a PA."""
+    if not spec:
+        return ()
+    slots = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            s = int(item, 0)
+        except ValueError as e:
+            raise ValueError(f"invalid io_mappings slot {item!r}") from e
+        if not MACOS_IOMAP.get(s, (0,))[0]:
+            known = ",".join(str(k) for k, e in sorted(MACOS_IOMAP.items()) if e[0])
+            raise ValueError(f"io_mappings slot {s} is not mapped in macOS (mapped: {known})")
+        slots.append(s)
+    return tuple(sorted(set(slots)))
+
+
+def setup_macos_iomap(ram, log, hwd0_idx, iomap_va_base, dummy=()):
+    """v56: io_mappings as macOS fills them (MACOS_IOMAP); each slot keeps its own 16 MiB window."""
+    for s in range(IOMAP_SLOT_COUNT):
+        off = 0x640 + s * 0x28
+        for k in range(0, 0x28, 8):
+            ram.write64(hwd0_idx, off + k, 0)
+    for s, (pa, total, elem, off18, flag20) in sorted(MACOS_IOMAP.items()):
+        off = 0x640 + s * 0x28
+        ram.write64(hwd0_idx, off + 0x20, flag20)
+        if not pa:
+            continue
+        pa_off = pa & (PAGE_SIZE_16K - 1)
+        slot_va = iomap_va_base + s * IOMAP_WINDOW_SIZE + pa_off
+        l3_t = s // 2
+        base_e = (s % 2) * 1024
+        if s in dummy:
+            kind = "RAM dummy"  # window keeps the default P0 + sink pages
+        else:
+            kind = "real"
+            pieces = SLOT_PIECES[s][1] if s in SLOT_PIECES else [(pa, total)]
+            n_pages = 0
+            for ppa, psize in pieces:
+                ppage = ppa & ~(PAGE_SIZE_16K - 1)
+                pn = ((ppa & (PAGE_SIZE_16K - 1)) + psize + PAGE_SIZE_16K - 1) // PAGE_SIZE_16K
+                for p in range(pn):
+                    ram.write64(
+                        IDX_IOMAP_L3 + l3_t, (base_e + n_pages + p) * 8, (ppage + p * PAGE_SIZE_16K) | PTE_FW_MMIO
+                    )
+                n_pages += pn
+        ram.write64(hwd0_idx, off + 0x00, pa)
+        ram.write64(hwd0_idx, off + 0x08, slot_va)
+        ram.write64(hwd0_idx, off + 0x10, (elem << 32) | total)
+        ram.write64(hwd0_idx, off + 0x18, off18)
+        log.write(
+            f"  IOMAP slot {s:2d}: PA={pa:#x} size={total:#x}/{elem:#x} +18={off18:#x} +20={flag20} {kind} VA={slot_va:#x}",
+            to_console=False,
+            to_file=True,
+        )
+    n_real = sum(1 for s, e in MACOS_IOMAP.items() if e[0] and s not in dummy)
+    log.write(f"  IOMAP: macOS table, {n_real} real slots" + (f", RAM dummies {sorted(dummy)}" if dummy else ""))
+
+
+def template_pointer_scan(data, ranges, known=()):
+    """v57: offsets (4-byte steps) of u64 values that look like firmware/kernel VAs, minus known ones."""
+    out = []
+    for lo, hi in ranges:
+        for o in range(lo, hi - 7, 4):
+            v = struct.unpack_from("<Q", data, o)[0]
+            if (v >> 40) in (0xFFFFFC, 0xFFFFFE) and o not in known:  # not 0xffffff..: -1 fields
+                out.append(o)
+    return out
+
+
+def apply_hwd0_template(ram, log, hwd0_idx, tpl, perf=None):
+    """v56: copy the kext-written HWDATA_0 ranges from this machine's macOS dump."""
+    if perf:
+        own = perf_hwdata0_bytes(perf)
+        a = HWD0_PERF_COUNT
+        parts = (
+            ("freq", HWD0_PERF_COUNT, HWD0_PERF_VOLT),
+            ("volt", HWD0_PERF_VOLT, HWD0_PERF_SRAM),
+            ("sram", HWD0_PERF_SRAM, HWD0_PERF_PCT),
+            ("pct", HWD0_PERF_PCT, a + len(own)),
+        )
+        diffs = ", ".join(
+            f"{n} {sum(1 for o in range(lo, hi) if own[o - a] != tpl[o])}" for n, lo, hi in parts
+        )
+        log.write(f"  TEMPLATE: perf table vs ADT-built: differing bytes {diffs} (values not logged)")
+    for lo, hi in HWD0_TEMPLATE_RANGES:
+        ram.write_bytes(hwd0_idx, lo, tpl[lo:hi])
+    for o in template_pointer_scan(tpl, HWD0_TEMPLATE_RANGES):
+        ram.write64(hwd0_idx, o, 0)
+        log.write(f"  TEMPLATE: HWDATA_0 +{o:#x} looked like a macOS pointer -> 0")
+    n = sum(hi - lo for lo, hi in HWD0_TEMPLATE_RANGES)
+    log.write(f"  TEMPLATE: HWDATA_0 {len(HWD0_TEMPLATE_RANGES)} ranges, {n:#x} bytes from macOS (values not logged)")
+
+
 def setup_handoff_uat_and_initdata(
-    devmem, ram, log, l1_idx, linked_already, ktrace=True, fwlog=True, real_mmio_slots=()
+    devmem, ram, log, l1_idx, linked_already, ktrace=True, fwlog=True, real_mmio_slots=(), perf=None,
+    hwd0_config=True, iomap="macos", iomap_dummy=(), template=None, hwd0_2730=0, gpu_pte="hwq",
 ):
-    if real_mmio_slots == DEFAULT_REAL_MMIO_SLOTS:
+    if iomap == "macos":
+        real_mmio_slots = tuple(s for s, e in sorted(MACOS_IOMAP.items()) if e[0] and s not in iomap_dummy)
+    if iomap == "macos":
+        mmio_tag = f"macos({len(real_mmio_slots)} real" + (f", dummy {','.join(map(str, iomap_dummy))})" if iomap_dummy else ")")
+    elif real_mmio_slots == DEFAULT_REAL_MMIO_SLOTS:
         mmio_tag = f"REAL({len(real_mmio_slots)} sgx)"
     elif real_mmio_slots:
         mmio_tag = f"REAL({','.join(str(s) for s in real_mmio_slots)})"
     else:
         mmio_tag = "shadow(31,40)"
+    perf_tag = f"{perf['nstates']}x{perf['ntables']}" if perf else "zero"
     log.write(
-        f"=== 4. Setup {TOTAL_RAM_PAGES} RAM Pages (InitData v48, mmio={mmio_tag}) + HANDOFF v3 + TTBAT[0] ==="
+        f"=== 4. Setup {TOTAL_RAM_PAGES} RAM Pages (InitData v69, mmio={mmio_tag}, perf={perf_tag}, cfg={len(HWD0_CONFIG) if hwd0_config else 0}, template={'yes' if template else 'no'}, 2730={'tpl' if hwd0_2730 is None else hwd0_2730}, gpu_pte={gpu_pte}) + HANDOFF v3 + TTBAT[0] ==="
     )
     ttb1_l3_pa = ram.page_pa(IDX_TTB1_L3)
     ttb0_l1_pa = ram.page_pa(IDX_TTB0_L1)
@@ -973,10 +1540,28 @@ def setup_handoff_uat_and_initdata(
         "INIT_GFX": va_base + L3_INIT_GFX * PAGE_SIZE_16K,
         "INIT_GFX1": va_base + L3_INIT_GFX1 * PAGE_SIZE_16K,
     }
+    gpu_regions = GPU_PTE_REGIONS[gpu_pte]
     for name, start_idx, n_pages, l3_slot in RAM_REGION_LAYOUT:
         va[name] = va_base + l3_slot * PAGE_SIZE_16K
+        pte_bits = PTE_GPU_FW_RW if name in gpu_regions else PTE_FW_RW
         for p in range(n_pages):
-            ram.write64(IDX_TTB1_L3, (l3_slot + p) * 8, ram.page_pa(start_idx + p) | PTE_FW_RW)
+            ram.write64(IDX_TTB1_L3, (l3_slot + p) * 8, ram.page_pa(start_idx + p) | pte_bits)
+    if gpu_regions:
+        log.write(f"  PTE: FW+GPU RW ({PTE_GPU_FW_RW:#x}) for {', '.join(gpu_regions)}; the rest FW-only")
+    if DESC_ALIAS == "low":
+        lv = KSM_DESC_LOW_VA
+        l1i, l2i, l3i = (lv >> 36) & 0x7FF, (lv >> 25) & 0x7FF, (lv >> 14) & 0x7FF
+        l2_idx = RAM_REGIONS_MAP["TTB0_L2"][0]
+        l3_idx = RAM_REGIONS_MAP["TTB0_L3"][0]
+        ram.write64(IDX_TTB0_L1, l1i * 8, ram.page_pa(l2_idx) | 0x3)
+        ram.write64(l2_idx, l2i * 8, ram.page_pa(l3_idx) | 0x3)
+        for mva, mname, mcount in (KSM_LOW_MAP if DESC_FILL == "gravity" else KSM_LOW_MAP[:1]):
+            assert (mva >> 25) == (lv >> 25)
+            for k in range(mcount):
+                ram.write64(l3_idx, (((mva >> 14) & 0x7FF) + k) * 8,
+                            ram.page_pa(RAM_REGIONS_MAP[mname][0]) | PTE_GPU_FW_RW)
+            log.write(f"  TTB0: {mname} also at {mva:#x}" + (f" (x{mcount})" if mcount > 1 else "")
+                      + (f" (L1[{l1i}] L2[{l2i:#x}], FW+GPU RW)" if mname == "KSM_DESC" else ""))
 
     uat_geom = build_uat_geometry_block()
 
@@ -1031,14 +1616,16 @@ def setup_handoff_uat_and_initdata(
         ram.write_bytes(IDX_IOMAP_L3 + t, 0, struct.pack("<2048Q", *entries))
 
     iomap_va_base = va_base + (1 << 25)
-    for i in range(IOMAP_SLOT_COUNT):
+    if iomap == "macos":
+        setup_macos_iomap(ram, log, hwd0_idx, iomap_va_base, iomap_dummy)
+    for i in range(IOMAP_SLOT_COUNT if iomap != "macos" else 0):
         off = 0x640 + i * 0x28
         ram.write64(hwd0_idx, off + 0x00, ram.page_pa(IDX_IOMAP_P0 + i))
         ram.write64(hwd0_idx, off + 0x08, iomap_va_base + i * IOMAP_WINDOW_SIZE)
         ram.write64(hwd0_idx, off + 0x10, (PAGE_SIZE_16K << 32) | IOMAP_WINDOW_SIZE)
         ram.write64(hwd0_idx, off + 0x18, 1)
         ram.write64(hwd0_idx, off + 0x20, 0)
-    for s in real_mmio_slots:
+    for s in real_mmio_slots if iomap != "macos" else ():
         pa, size, label = REAL_MMIO_SLOTS[s]
         field, pieces = SLOT_PIECES.get(s, (size, [(pa, size)]))
         pa_off = pa & (PAGE_SIZE_16K - 1)
@@ -1099,9 +1686,33 @@ def setup_handoff_uat_and_initdata(
             ram.write32(IDX_IOMAP_P0 + 40, off, devmem.read32(SGX_COREMASK_PA + off))
         iomap_exp[40] = ram.read_page_bytes(IDX_IOMAP_P0 + 40)
     ram.write64(hwd0_idx, 0xFA0, va["HWD_FA0"])
+    if hwd0_config:
+        for off, fmt, *vals in HWD0_CONFIG:
+            ram.write_bytes(hwd0_idx, off, struct.pack(fmt, *vals))
+        ram.write64(hwd0_idx, HWD0_27D8_OFF, va["HWD_27D8"])
+        log.write(f"  CFG: HWDATA_0 +{HWD0_27D8_OFF:#x} = HWD_27D8 {va['HWD_27D8']:#x} (4 pages, zero)")
+        log.write(f"  CFG: HWDATA_0 {len(HWD0_CONFIG)} config fields (+0xfc4..+0x2818, driver constants / flag bits)")
+    if perf:
+        ram.write_bytes(hwd0_idx, HWD0_PERF_COUNT, perf_hwdata0_bytes(perf))
+        log.write(
+            f"  PERF: HWDATA_0 +{HWD0_PERF_COUNT:#x} count, +{HWD0_PERF_FREQ:#x} MHz[16], "
+            f"+{HWD0_PERF_VOLT:#x} volt[16][16], +{HWD0_PERF_SRAM:#x} sram[16][16], +{HWD0_PERF_PCT:#x} f32 pct"
+        )
     ram.write64(hwd0_idx, 0xFA8, va["HWD_FA8"])
     hwdfa8_idx = RAM_REGIONS_MAP["HWD_FA8"][0]
     ram.write64(hwdfa8_idx, 0x80, va["HWD_FA8_80"])
+    if template:
+        apply_hwd0_template(ram, log, hwd0_idx, template["hwdata0"], perf)
+        ram.write64(hwd0_idx, 0x30, 0)  # macOS: 0 (the kext's optional object at acc+0x1c178 is absent)
+        if hwd0_config:
+            ram.write64(hwd0_idx, HWD0_27D8_OFF, va["HWD_27D8"] + HWD_27D8_SUB)
+            ram.write64(hwd0_idx, HWD0_27D8_OFF + 8, va["HWD_27D8"])
+            log.write(f"  TEMPLATE: +0x27d8 = HWD_27D8 + {HWD_27D8_SUB:#x}, +0x27e0 = HWD_27D8 (as in macOS)")
+        if hwd0_2730 is not None:
+            # v59: G[0x109e1c] (notifier insert / host-programmed KSM) <- HWDATA_0 +0x2730
+            old = ram.read32(hwd0_idx, 0x2730)
+            ram.write32(hwd0_idx, 0x2730, hwd0_2730)
+            log.write(f"  TEMPLATE: +0x2730 {old} -> {hwd0_2730} (0 = tag 15 programs the KSM slot itself)")
 
     b0_idx = RAM_REGIONS_MAP["EXTRA_B0_GFX"][0]
     b0_sync_pg = 0xE71C // PAGE_SIZE_16K
@@ -1114,6 +1725,16 @@ def setup_handoff_uat_and_initdata(
     ram.write64(b8_idx, 0x788, va["EXTRA_B0_GFX"] + 0xE71C)
 
     h481_idx = RAM_REGIONS_MAP["HWD_GFX1_481"][0]
+    if template:
+        g1 = template["gfx1_481"]
+        ram.write_bytes(h481_idx, 0, g1)
+        log.write(f"  TEMPLATE: HWD_GFX1_481 = macOS buffer ({len(g1):#x} bytes, values not logged)")
+        for o in template_pointer_scan(g1, ((0, len(g1)),), GFX1_481_TEMPLATE_PTRS):
+            ram.write_bytes(h481_idx, o, bytes(8))
+            log.write(f"  TEMPLATE: HWD_GFX1_481 +{o:#x} looked like a macOS pointer -> 0")
+        for o, name in sorted(GFX1_481_TEMPLATE_PTRS.items()):
+            ram.write_bytes(h481_idx, o, struct.pack("<Q", va[name]))
+            log.write(f"  TEMPLATE: HWD_GFX1_481 +{o:#x} = {name} {va[name]:#x}")
     h481_sub_pg = 0x8284 // PAGE_SIZE_16K
     h481_sub_idx = h481_idx + h481_sub_pg
     ram.write64(h481_sub_idx, 0x8284 % PAGE_SIZE_16K, va["HWD_481_SUB"])
@@ -1140,7 +1761,9 @@ def setup_handoff_uat_and_initdata(
         "SUB200_GFX1": {0: ram.read_page_bytes(sub200_gfx1_idx)},
         "EXTRA_B0_GFX": {b0_sync_pg: ram.read_page_bytes(b0_sync_idx)},
         "EXTRA_B8_GFX1": {0: ram.read_page_bytes(b8_idx)},
-        "HWD_GFX1_481": {h481_sub_pg: ram.read_page_bytes(h481_sub_idx)},
+        "HWD_GFX1_481": {
+            p: ram.read_page_bytes(h481_idx + p) for p in range((TEMPLATE_FILES["gfx1_481"][1] + PAGE_SIZE_16K - 1) // PAGE_SIZE_16K)
+        },
     }
     if iomap_exp:
         exp_pages["IOMAP_DUMMY"] = iomap_exp
@@ -1781,13 +2404,142 @@ def hwq_nop_entry(ts=HWQ_TS0):
     return bytes(e)
 
 
-def write_hwq_entries(ram, exp_pages):
-    """Fill HWQ ring entry 0 (before the tag-14 doorbell) according to HWQ_ENTRY_KIND."""
+def ksm_compute_registers(resource, cdm, robustness, scratch, identity, context_work=0):
+    """v67: the 40-write register program of the native G17G first compute dispatch.
+    From Gravity Linux drm-shim g17g_compute.build_compute_registers (GPL-2.0, ADevWithAnIdea/m1n1)."""
+    return (
+        (0x1A510, resource), (0x1A420, cdm),
+        (0x1A4D0, resource + 0x1480), (0x1A4D8, resource + 0x1488),
+        (0x1A4E0, resource + 0x1490), (0x1A4E8, resource + 0x1498),
+        (0x1A440, 0x0000000154024201), (0x0D4A1, 0x54B), (0x0D411, 0x0000000200000001),
+        (0x0A599, 0x000000F500400020), (0x1A458, 0x0000000010C08860), (0x101D9, 0x1C),
+        (0x1A089, 0), (0x1A091, 0), (0x1A059, 0), (0x1A061, 0), (0x1A0B9, 0), (0x1A0C1, 0),
+        (0x101D1, 0), (0x0D479, 0), (0x1A0E9, 8), (0x1A141, 0), (0x107A1, 0xFF0000),
+        (0x1A540, identity), (0x014A9, identity), (0x0A351, identity), (0x0A731, 0),
+        (0x10201, context_work), (0x10428, context_work), (0x14028, 0), (0x14070, robustness | 1),
+        (0x10229, scratch + 0x1E800), (0x140A8, scratch + 0x1F000),
+        (0x10099, scratch + 0x0F405), (0x10091, scratch + 0x1E400),
+        (0x0A5C1, scratch + 0x00005), (0x0A5C9, scratch + 0x0F000),
+        (0x0A731, 0), (0x1A440, 0x0000000154024209), (0x0A599, 0x0000006000400020),
+    )
+
+
+def ksm_descriptor_bytes(va):
+    """v67: 0x1000-byte selector-3 compute item in the G17G drm-shim layout (build_compute_descriptor,
+    GPL-2.0), context 0, one empty job. Addresses: TTB0 aliases from KSM_LOW_MAP, FW pointers in KSM_AUX."""
+    low = {name: lv for lv, name, _ in KSM_LOW_MAP}
+    desc_low, cdm, res, rob, scr = (low["KSM_DESC"], low["KSM_CDM"], low["KSM_RES"], low["KSM_ROB"],
+                                    low["KSM_SCR"])
+    aux = {k: va["KSM_AUX"] + o for k, o in KSM_AUX_OFFS.items()}
+    ident = KSM_DISPATCH_IDENTITY
+    regs = ksm_compute_registers(res, cdm, rob, scr, ident)
+    assert len(regs) == 40
+    d = bytearray(0x1000)
+    struct.pack_into("<IQI", d, 0, KSM_DESC_SELECTOR, 0, 0)  # selector, submit sequence, context id
+    struct.pack_into("<Q", d, 0x10, aux["scheduler"])
+    struct.pack_into("<4H", d, 0x18, 0x25, 0x27, 0x27, 0x28)
+    for i, (r, v) in enumerate(regs):
+        struct.pack_into("<IQ", d, 0x40 + i * 0xC, r, v)
+    struct.pack_into("<QI", d, 0x740, desc_low + 0x40, 40)
+    rv = dict()
+    for r, v in regs:
+        rv.setdefault(r, v)
+    for i, (r, v) in enumerate(((0x10099, rv[0x0A5C1]), (0x10091, rv[0x0A5C9]),
+                                (0x0A5C1, rv[0x10099]), (0x0A5C9, rv[0x10091]))):
+        struct.pack_into("<IQ", d, 0x760 + i * 0xC, r, v)
+    struct.pack_into("<QI", d, 0xE60, desc_low + 0x760, 4)
+    struct.pack_into("<Q", d, 0xED8, res)
+    struct.pack_into("<Q", d, 0xEE0, cdm)  # address of the terminator word
+    struct.pack_into("<Q", d, 0xF08, 0x0000000154024201)
+    struct.pack_into("<I", d, 0xF20, ident >> 32)
+    struct.pack_into("<I", d, 0xF28, 0xFFFFFFFF)
+    struct.pack_into("<Q", d, 0xF40, aux["dispatch_a"])
+    struct.pack_into("<Q", d, 0xF48, aux["dispatch_b"])
+    struct.pack_into("<IIII", d, 0xF50, 1 << 8, 0, 0, 0)  # queue submission, index, ordinal
+    struct.pack_into("<I", d, 0xF60, 1)  # lifecycle ordinal
+    struct.pack_into("<Q", d, 0xF68, ident & 0xFFFFFFFF)
+    struct.pack_into("<Q", d, 0xF70, 0)  # tail submit sequence
+    struct.pack_into("<Q", d, 0xF7C, aux["status_a"])
+    struct.pack_into("<Q", d, 0xF84, aux["status_b"])
+    shr = va.get("KSM_SHR", aux["shared_control"])
+    assert shr & 0xFFFF == 0, "shared control must be 64 KiB aligned (descriptor +0xFAC overlaps it)"
+    struct.pack_into("<Q", d, 0xFB2, shr)
+    struct.pack_into("<I", d, 0xFBA, 0xB1000001)
+    d[0xFC4] = 0x80
+    d[0xFC5] = 0x66
+    struct.pack_into("<Q", d, 0xFCB, aux["zero_page"])
+    d[0xFD3] = 2
+    struct.pack_into("<H", d, 0xFDA, 4)
+    return bytes(d)
+
+
+def hwq_work_entry(ts, va):
+    """v64: KSM work record in the G17G drm-shim layout (type 0), pointing at KSM_DESC / KSM_QREC."""
+    m40 = (1 << 40) - 1
+    e = bytearray(HWQ_ENTRY_STRIDE)
+    w0 = ((ts & m40) << 2) | ((HWQ_SLOT & 0x7F) << 42) | ((HWQ_B_RAW & 3) << 59)
+    struct.pack_into("<Q", e, 0x00, w0)
+    struct.pack_into("<Q", e, 0x10, va["KSM_DESC"])
+    struct.pack_into("<Q", e, 0x18, va["KSM_QREC"])
+    struct.pack_into("<Q", e, 0x20, KSM_WORK_W20)
+    struct.pack_into("<Q", e, 0x28, ((HWQ_SLOT & 0x7F) << 40) | ((ts - 1) & m40))
+    struct.pack_into("<Q", e, 0x138, KSM_WORK_W138)
+    struct.pack_into("<QQ", e, 0x150, *KSM_WORK_LOCATORS)
+    struct.pack_into("<Q", e, 0x178, KSM_WORK_W178)
+    struct.pack_into("<Q", e, 0x180, KSM_WORK_W180)
+    return bytes(e)
+
+
+def hwq_entry_bytes(ts, kind=None, va=None):
+    kind = kind or HWQ_ENTRY_KIND
+    if kind == "work":
+        return hwq_work_entry(ts, va)
+    if kind == "nop":
+        return hwq_nop_entry(ts)
+    e = bytearray(hwq_nop_entry(ts))
+    for off in HWQ_CANARY_OFFS_ALL if kind == "canary-all" else HWQ_CANARY_OFFS_PAYLOAD:
+        struct.pack_into("<Q", e, off, HWQ_CANARY_BASE | (off << 16))
+    return bytes(e)
+
+
+def write_hwq_entries(ram, exp_pages, ts_next=None, kind=None, va=None):
+    """Fill HWQ ring entries (before the tag-14 doorbell) according to HWQ_ENTRY_KIND / HWQ_INDEX_MODE.
+    Returns (w0 of the entry the queue runs next, its ring index)."""
     hwq_idx = RAM_REGIONS_MAP["HWQ"][0]
-    if HWQ_ENTRY_KIND == "nop":
-        ram.write_bytes(hwq_idx, 0, hwq_nop_entry())
-    exp_pages["HWQ"] = {0: ram.read_page_bytes(hwq_idx)}
-    return struct.unpack_from("<Q", ram.read_page_bytes(hwq_idx), 0)[0]
+    epp = PAGE_SIZE_16K // HWQ_ENTRY_STRIDE
+    kind = kind or HWQ_ENTRY_KIND
+    if kind == "work":
+        if DESC_FILL == "gravity" and va is not None:
+            ram.write_bytes(RAM_REGIONS_MAP["KSM_DESC"][0], 0, ksm_descriptor_bytes(va))
+            ram.write_bytes(RAM_REGIONS_MAP["KSM_CDM"][0], 0, struct.pack("<I", KSM_CDM_TERMINATOR))
+            exp_pages["KSM_CDM"] = {0: ram.read_page_bytes(RAM_REGIONS_MAP["KSM_CDM"][0])}
+        else:
+            ram.write_bytes(RAM_REGIONS_MAP["KSM_DESC"][0], 0, struct.pack("<I", KSM_DESC_SELECTOR))
+        exp_pages["KSM_DESC"] = {0: ram.read_page_bytes(RAM_REGIONS_MAP["KSM_DESC"][0])}
+        ram.write_bytes(RAM_REGIONS_MAP["KSM_QREC"][0], 0, ksm_qrec_bytes(va=va))
+        if QREC_FILL == "gravity" and va is not None:
+            for off, val in KSM_QAUX_WORDS:
+                ram.write64(RAM_REGIONS_MAP["KSM_QAUX"][0], off, val)
+            exp_pages["KSM_QAUX"] = {0: ram.read_page_bytes(RAM_REGIONS_MAP["KSM_QAUX"][0])}
+        exp_pages["KSM_QREC"] = {0: ram.read_page_bytes(RAM_REGIONS_MAP["KSM_QREC"][0])}
+    if kind == "zero":
+        exp_pages["HWQ"] = {0: ram.read_page_bytes(hwq_idx)}
+        return struct.unpack_from("<Q", ram.read_page_bytes(hwq_idx), 0)[0], 0
+    if HWQ_INDEX_MODE == "fill":
+        slots = [(i, i) for i in range(HWQ_RING_ENTRIES)]
+        run = (ts_next or 0) & 0xFF
+    else:
+        slots = [(0, HWQ_TS0)]
+        run = 0
+        if HWQ_INDEX_MODE == "auto" and ts_next is not None:
+            run = ts_next & 0xFF
+            slots = [(run, ts_next)]  # v64: only the entry the queue runs next
+    for i, ts in slots:
+        ram.write_bytes(hwq_idx + i // epp, (i % epp) * HWQ_ENTRY_STRIDE, hwq_entry_bytes(ts, kind, va))
+    pages = sorted({i // epp for i, _ in slots})
+    exp_pages.setdefault("HWQ", {}).update({pg: ram.read_page_bytes(hwq_idx + pg) for pg in pages})
+    w0 = struct.unpack_from("<Q", ram.read_page_bytes(hwq_idx + run // epp), (run % epp) * HWQ_ENTRY_STRIDE)[0]
+    return w0, run
 
 
 def write_hwq_register_cmd(ram, va, exp_pages, slot_idx, patch_exp=True, cmd_tag=15):
@@ -1808,6 +2560,43 @@ def write_hwq_register_cmd(ram, va, exp_pages, slot_idx, patch_exp=True, cmd_tag
         p7_exp = bytearray(exp_map.get(7, ZERO_PAGE))
         p7_exp[slot_off : slot_off + len(wc)] = wc
         exp_map[7] = bytes(p7_exp)
+
+
+def drain_rx_channels(ram, tally, samples=None, t0=None):
+    """v53: act as the host on an RX doorbell: count stats message types, then read = write on
+    every GFX/GFX1 RX channel so the firmware never sees a full ring. Returns entries consumed."""
+    consumed = 0
+    for tag in ("GFX", "GFX1"):
+        for ch in RX_CHANNELS:
+            st_idx = RAM_REGIONS_MAP[f"{ch}_STATE_{tag}"][0]
+            r_p = ram.read32(st_idx, CH_STATE_READ_PTR)
+            w_p = ram.read32(st_idx, CH_STATE_WRITE_PTR)
+            if r_p == w_p:
+                continue
+            if ch == "CH1F0" and w_p < STATS_RING_COUNT and r_p < STATS_RING_COUNT:
+                ring_idx = RAM_REGIONS_MAP[f"{ch}_RING_{tag}"][0]
+                i = r_p
+                while i != w_p:
+                    off = i * STATS_MSG_STRIDE
+                    pg, po = ring_idx + off // PAGE_SIZE_16K, off % PAGE_SIZE_16K
+                    mtype = ram.read32(pg, po)
+                    key = (tag, ch, mtype)
+                    first = key not in tally
+                    tally[key] = tally.get(key, 0) + 1
+                    if samples is not None and len(samples) < RX_SAMPLE_MAX + 1:
+                        if mtype != STATS_TYPE_PERIODIC or first:
+                            raw = b"".join(
+                                struct.pack("<I", ram.read32(pg, po + k)) for k in range(0, STATS_MSG_STRIDE, 4)
+                            ) if po + STATS_MSG_STRIDE <= PAGE_SIZE_16K else b""
+                            dt = (time.monotonic() - t0) if t0 is not None else 0.0
+                            samples.append((tag, ch, i, mtype, dt, raw))
+                    i = (i + 1) % STATS_RING_COUNT
+            else:
+                key = (tag, ch, None)
+                tally[key] = tally.get(key, 0) + 1
+            consumed += 1
+            ram.write32(st_idx, CH_STATE_READ_PTR, w_p)
+    return consumed
 
 
 def agx_peek(devmem):
@@ -1834,6 +2623,18 @@ def fender_hold(devmem, log):
     after = devmem.read32(pa)
     perf = devmem.read32(AGX_BASE_PA + 0xE01000)
     log.write(f"  FENDER hold: +{FENDER_GATING_OFF:#x} {before:#x}->{after:#x}, GPC perf state +0xe01000={perf:#x}")
+
+
+def fender_enable_gating(devmem, log):
+    """v49: G17::AGXFenderCommon::init -> enableDynamicFenderGating: sgx+0xd06030 &= ~6."""
+    pa = AGX_BASE_PA + FENDER_GATING_OFF
+    before = devmem.read32(pa)
+    devmem.write32(pa, before & ~0x6 & 0xFFFFFFFF)
+    after = devmem.read32(pa)
+    perf = devmem.read32(AGX_BASE_PA + 0xE01000)
+    log.write(
+        f"  FENDER gating on: +{FENDER_GATING_OFF:#x} {before:#x}->{after:#x}, GPC perf state +0xe01000={perf:#x}"
+    )
 
 
 def log_agx_peek(log, label, cur, ref=None):
@@ -1898,6 +2699,21 @@ def run_probe(args, log):
     exp_pages = {}
     agx_before = None
     agx_last = None  # v43: previous AGX snapshot for the time series
+    perf = None
+
+    if not args.no_perf_tables:
+        log.write("=== 0. GPU perf-state table from the ADT (v50) ===")
+        try:
+            perf = load_perf_table(devmem, log, args.adt)
+        except (OSError, ValueError, KeyError, struct.error) as e:
+            log.write(f"  ERROR: perf table: {e}; use --adt FILE or --no-perf-tables (= v49)")
+            devmem.close()
+            return 1
+
+    template = None
+    if args.template:
+        log.write("=== 0b. macOS InitData template (v56) ===")
+        template = load_template(log, args.template)
 
     try:
         ram = LockedRamPages(TOTAL_RAM_PAGES)
@@ -1911,6 +2727,8 @@ def run_probe(args, log):
         gfx_on = set_pmgr_state(devmem, log, "0x16a GFX", ADDR_GFX, 0xF, clear_reset=True)
         if not gfx_on:
             return 1
+        if FENDER_MODE == "gate":
+            fender_enable_gating(devmem, log)
 
         log.write("=== 2. Boot BOTH ASCs concurrently ===")
         counts = {}
@@ -1952,6 +2770,13 @@ def run_probe(args, log):
             ktrace=not args.no_ktrace,
             fwlog=not args.no_fwlog,
             real_mmio_slots=real_mmio_slots,
+            perf=perf,
+            hwd0_config=not args.no_hwd0_config,
+            iomap=args.iomap,
+            iomap_dummy=parse_iomap_dummy(args.iomap_dummy),
+            template=template,
+            hwd0_2730=None if args.hwd0_2730 == "template" else int(args.hwd0_2730),
+            gpu_pte=args.gpu_pte,
         )
         uat_written = True
 
@@ -1983,6 +2808,10 @@ def run_probe(args, log):
         tx_cl0_step = 0
         tx_cl0_last_t = None
         prev_cmdq_map = {}
+        rx_doorbells = 0
+        rx_tally = {}
+        rx_samples = []
+        rx_t0 = time.monotonic()
         deadline = time.monotonic() + 2.0
         while total_rx < 64 and time.monotonic() < deadline:
             got_any = False
@@ -1993,9 +2822,15 @@ def run_probe(args, log):
                     msg0 = devmem.read64(base + ASC_MBOX_I2A_RECV0)
                     msg1 = devmem.read64(base + ASC_MBOX_I2A_RECV1) & 0xFFFFFFFF
                     counts[tag] += 1
+                    ep = msg1 & 0xFF
+                    if not args.no_rx_drain and ep == 32 and ((msg0 >> 48) & 0x3F) == RX_DOORBELL_TYPE:
+                        rx_doorbells += 1
+                        if rx_doorbells <= RX_DOORBELL_LOG_MAX:
+                            log_rx(log, tag, counts[tag], msg0, msg1)
+                        drain_rx_channels(ram, rx_tally, rx_samples, rx_t0)
+                        continue
                     total_rx += 1
                     log_rx(log, tag, counts[tag], msg0, msg1)
-                    ep = msg1 & 0xFF
                     if ep == 1:
                         crash_seen.append(tag)
                     elif ep == 32 and ((msg0 >> 48) & 0x3F) == 0x9:
@@ -2056,6 +2891,11 @@ def run_probe(args, log):
                         f"(DC type={DC_COMPANION_TYPE_GFX:#x} companion, gfx1_r={gfx1_r})"
                     )
                     asc_send(devmem, ASCS[0][2], DEVCTRL_DOORBELL_MSG0, 0x21)
+                    dc_companion_sent_t = time.monotonic()
+                    deadline = dc_companion_sent_t + 1.5
+                else:
+                    # v58: GFX1 took its DC_Init itself; skip the companion but keep the chain going.
+                    log.write(f"  .. GFX companion DC skipped (GFX1 consumed DC_Init, gfx1_r={gfx1_r})")
                     dc_companion_sent_t = time.monotonic()
                     deadline = dc_companion_sent_t + 1.5
                 dc_companion_sent = True
@@ -2147,11 +2987,35 @@ def run_probe(args, log):
                     elif tx_cl0_step < len(CL_PROBE_TAGS):
                         t_val = CL_PROBE_TAGS[tx_cl0_step]
                         if t_val == 14:
-                            if FENDER_HOLD:
+                            if FENDER_MODE == "hold":
                                 fender_hold(devmem, log)
-                            hwq_w0 = write_hwq_entries(ram, exp_pages)
+                            else:
+                                log.write(
+                                    f"  FENDER before tag 14: +{FENDER_GATING_OFF:#x}="
+                                    f"{devmem.read32(AGX_BASE_PA + FENDER_GATING_OFF):#x}, "
+                                    f"GPC perf state +0xe01000={devmem.read32(AGX_BASE_PA + 0xE01000):#x}"
+                                )
+                            q10 = devmem.read64(AGX_BASE_PA + 0x21010)
+                            ts_next = q10 & ((1 << 40) - 1)
+                            kick_no = sum(1 for t in CL_PROBE_TAGS[1:tx_cl0_step + 1] if t == 14)
+                            kick_kind = HWQ_KICK_PLAN[kick_no - 1] if 0 < kick_no <= len(HWQ_KICK_PLAN) else None
+                            kick_kind = HWQ_ENTRY_KIND if kick_kind in (None, "nop") else kick_kind
+                            hwq_w0, hwq_run = write_hwq_entries(ram, exp_pages, ts_next, kick_kind, va)
                             log.write(
-                                f"  HWQ entry 0 ({HWQ_ENTRY_KIND}): w0={hwq_w0:#018x}, tag 14 n={HWQ_KICK_N}"
+                                f"  HWQ kick {kick_no}: +0x21010={q10:#x} -> next ts {ts_next:#x}; entries mode={HWQ_INDEX_MODE}, "
+                                f"run index {hwq_run} ({kick_kind}): w0={hwq_w0:#018x}, tag 14 n={HWQ_KICK_N}"
+                                + (
+                                    f", canaries {HWQ_CANARY_BASE:#x}|off<<16 at "
+                                    f"{len(HWQ_CANARY_OFFS_ALL if kick_kind == 'canary-all' else HWQ_CANARY_OFFS_PAYLOAD)} offsets"
+                                    if kick_kind in ("canary", "canary-all")
+                                    else ""
+                                )
+                                + (
+                                    f", +0x10=KSM_DESC {va['KSM_DESC']:#x} (selector {KSM_DESC_SELECTOR}), "
+                                    f"+0x18=KSM_QREC {va['KSM_QREC']:#x}, +0x178={KSM_WORK_W178:#x}"
+                                    if kick_kind == "work"
+                                    else ""
+                                )
                             )
                         write_work_cmd_slot(ram, va, exp_pages, tx_cl0_step, t_val, patch_exp=True)
                         payload = struct.pack(
@@ -2169,15 +3033,31 @@ def run_probe(args, log):
                             cur_agx = agx_peek(devmem)
                             log_agx_peek(log, "tag=14 +20ms", cur_agx, agx_last)
                             agx_last = cur_agx
+                            k_fsts = devmem.read64(MMU_FSTS)
+                            k_fadr = devmem.read64(MMU_FADR)
+                            log.write(
+                                f"  tag=14 +20ms: MMU_FSTS={k_fsts:#x} MMU_FADR={k_fadr:#x} (fault addr {k_fadr << 6:#x})"
+                                + (f" crash={crash_seen}" if crash_seen else "")
+                            )
                         deadline = tx_cl0_last_t + 0.6
                         tx_cl0_step += 1
                     else:
                         tx_cl0_step = len(CL_PROBE_TAGS) + 1
-                        deadline = min(deadline, time.monotonic() + 0.25)
+                        deadline = time.monotonic() + POST_TAG_WAIT_S
             if not got_any:
                 time.sleep(0.002)
 
+        if not args.no_rx_drain:
+            drain_rx_channels(ram, rx_tally, rx_samples, rx_t0)
         log.write(f"=== 6. Post-INIT Status (rx={total_rx} crash={crash_seen}) ===")
+        if rx_doorbells or rx_tally:
+            tally_str = ", ".join(
+                f"{t}/{c}:{'?' if m is None else hex(m)}x{n}" for (t, c, m), n in sorted(rx_tally.items(), key=str)
+            )
+            log.write(f"  RX doorbells (0x42): {rx_doorbells}; drained: {tally_str or 'nothing'}")
+            for tag, ch, idx, mtype, dt, raw in rx_samples:
+                words = " ".join(f"{w:08x}" for w in struct.unpack(f"<{len(raw) // 4}I", raw))
+                log.write(f"    {tag}/{ch}[{idx}] type={mtype:#x} t+{dt:.3f}s: {words}")
         for tag, _, base, _, _, _, _ in ASCS:
             sts = devmem.read32(base + ASC_CPU_STATUS)
             log.write(f"  {tag:4s} CPU_STS @ {base + ASC_CPU_STATUS:#012x}: {sts:#010x}")
@@ -2223,6 +3103,17 @@ def run_probe(args, log):
         salo = devmem.read32(SAPT_ALO)
         sahi = devmem.read32(SAPT_AHI)
         log.write(f"  MMU_FSTS={fsts:#018x} MMU_FADR={fadr:#018x}")
+        if fsts & 1:
+            fa = fadr << 6
+            info = (
+                f"valid, reason={(fsts >> 1) & 7}, read={(fsts >> 4) & 1}, level={(fsts >> 7) & 3}, "
+                f"unit={(fsts >> 9) & 0xFF:#x}, addr={fa:#x}"
+            )
+            if (fa >> 32) == (HWQ_CANARY_BASE >> 32):
+                info += f" = HWQ CANARY of entry +{(fa >> 16) & 0xFFFF:#x} (+{fa & 0xFFFF:#x})"
+            elif fa >> 40 == 0x4 and 0x2000A04000 <= (fa & ((1 << 40) - 1)) < 0x2000A24000:
+                info += f" = HWQ +{(fa & ((1 << 40) - 1)) - 0x2000A04000:#x}"
+            log.write(f"  MMU fault decode (Asahi pre-G14 field layout, tentative): {info}")
         if agx_before is not None:
             log_agx_peek(log, "after", agx_peek(devmem), agx_before)
         if args.power_peek:
@@ -2335,9 +3226,9 @@ def run_probe(args, log):
 
 
 def main():
-    global HWQ_KICK_N, HWQ_ENTRY_KIND, FENDER_HOLD
+    global HWQ_KICK_N, HWQ_ENTRY_KIND, HWQ_INDEX_MODE, HWQ_KICK_PLAN, CL_PROBE_TAGS, FENDER_MODE, DESC_ALIAS, DESC_FILL, QREC_FILL
     parser = argparse.ArgumentParser(
-        description="G17 UAT + dual-ASC ep 0x20 InitData + Barrier Ack + DC_Init + TX CL_0 probe v48"
+        description="G17 UAT + dual-ASC ep 0x20 InitData + Barrier Ack + DC_Init + TX CL_0 probe v69"
     )
     parser.add_argument("--only-gfx", action="store_true", help="Send ep 0x20 INIT only to gfx-asc (not gfx1-asc)")
     parser.add_argument(
@@ -2376,10 +3267,72 @@ def main():
         help="Map 13 static sgx/sapt MMIO slots (17,31,33,34,36,37,38,39,40,42,48,50,53) via PTE_FW_MMIO instead of RAM shadow (overridden by --mmio-slots)",
     )
     parser.add_argument(
-        "--no-fender-hold",
-        action="store_true",
-        help="Do not set sgx+0xd06030 bit 2 (disable dynamic Fender gating) before the tag-14 doorbell (= v47)",
+        "--fender",
+        choices=("gate", "hold", "off"),
+        default="gate",
+        help="gate (v49): clear sgx+0xd06030 bits 1..2 after power-on like AGXFenderCommon::init; "
+        "hold (v48): set bit 2 before tag 14; off (v47): leave it",
     )
+    parser.add_argument(
+        "--no-perf-tables",
+        action="store_true",
+        help="Leave the HWDATA_0 perf-state tables zero (= v49)",
+    )
+    parser.add_argument(
+        "--no-hwd0-config", action="store_true", help="Leave the HWDATA_0 config scalars zero (= v50)"
+    )
+    parser.add_argument(
+        "--no-rx-drain", action="store_true", help="Do not consume RX channels on RX doorbells (= v52)"
+    )
+    parser.add_argument("--adt", help="Read the ADT from this file instead of debugfs / /chosen j714c,adt")
+    parser.add_argument(
+        "--iomap",
+        choices=("macos", "legacy"),
+        default="macos",
+        help="macos (v56): io_mappings exactly as macOS 27.3, every listed region real MMIO; "
+        "legacy (v55): 16 MiB RAM dummies + --real-mmio/--mmio-slots",
+    )
+    parser.add_argument(
+        "--iomap-dummy",
+        default=None,
+        help="With --iomap macos: comma-separated slots to keep on RAM dummies instead of real MMIO",
+    )
+    parser.add_argument(
+        "--template",
+        default=TEMPLATE_DIR_DEFAULT,
+        help=f"Directory with this machine's macOS InitData dump (default {TEMPLATE_DIR_DEFAULT})",
+    )
+    parser.add_argument(
+        "--gpu-pte",
+        choices=tuple(GPU_PTE_REGIONS),
+        default="hwq",
+        help="Regions mapped FW+GPU RW: hwq = HWQ+EVRING (default), ksm = +CMDQ_CL, none = v59 (all FW-only)",
+    )
+    parser.add_argument(
+        "--desc-alias",
+        choices=("low", "none"),
+        default="low",
+        help="low = map KSM_DESC at 0x7200340000 in context 0 TTBR0 (default); none = v65",
+    )
+    parser.add_argument(
+        "--desc-fill",
+        choices=("gravity", "zero"),
+        default="gravity",
+        help="gravity = drm-shim selector-3 item with an empty CDM stream (default); zero = v66",
+    )
+    parser.add_argument(
+        "--qrec-fill",
+        choices=("gravity", "none"),
+        default="gravity",
+        help="gravity = queue record +0x00/+0x10/+0x70 -> pointer block / job list / queue aux pages (default); none = v68",
+    )
+    parser.add_argument(
+        "--hwd0-2730",
+        choices=("0", "1", "template"),
+        default="0",
+        help="HWDATA_0 +0x2730 after the template (G[0x109e1c]); 0 = tag 15 programs the KSM slot (default), template = v58",
+    )
+    parser.add_argument("--no-template", dest="template", action="store_const", const=None, help="Do not use the template (= v55 data)")
     parser.add_argument(
         "--no-power-mmio",
         action="store_true",
@@ -2408,10 +3361,21 @@ def main():
         help=f"n in the tag-14 doorbell for hardware queue slot {HWQ_SLOT} (default {HWQ_KICK_N}; 0 = ring with n=0)",
     )
     parser.add_argument(
+        "--hwq-plan",
+        default=",".join(HWQ_KICK_PLAN),
+        help="One tag-14 kick per kind (nop = --hwq-entry NOP, work = G17G-layout work record); default work (v64: nop,work); nop = v63",
+    )
+    parser.add_argument(
+        "--hwq-index",
+        choices=("auto", "0", "fill"),
+        default=HWQ_INDEX_MODE,
+        help="Where the HWQ entry goes: auto = index/ts from sgx+0x21010 (+ entry 0, default), 0 = v61, fill = all 256",
+    )
+    parser.add_argument(
         "--hwq-entry",
-        choices=("nop", "zero"),
+        choices=("canary", "canary-all", "nop", "zero"),
         default=HWQ_ENTRY_KIND,
-        help=f"HWQ ring entry 0 before the tag-14 doorbell (default {HWQ_ENTRY_KIND}; zero = v41 behaviour)",
+        help=f"HWQ ring entry 0 before the tag-14 doorbell (default {HWQ_ENTRY_KIND}: payload canaries; canary-all = v62, nop = v60, zero = v41)",
     )
     parser.add_argument("--no-agx-peek", action="store_true", help="Do not read AGX registers (sgx+0x21000..)")
     parser.add_argument(
@@ -2429,10 +3393,19 @@ def main():
         parser.error("--hwq-kick must be 0..65535")
     HWQ_KICK_N = args.hwq_kick
     HWQ_ENTRY_KIND = args.hwq_entry
-    FENDER_HOLD = not args.no_fender_hold
+    HWQ_INDEX_MODE = args.hwq_index
+    HWQ_KICK_PLAN = tuple(k for k in args.hwq_plan.split(",") if k)
+    DESC_ALIAS = args.desc_alias
+    DESC_FILL = args.desc_fill
+    QREC_FILL = args.qrec_fill
+    if not HWQ_KICK_PLAN or any(k not in ("nop", "work") for k in HWQ_KICK_PLAN) or len(HWQ_KICK_PLAN) > 6:
+        parser.error("--hwq-plan: 1..6 comma-separated kinds from nop,work")
+    CL_PROBE_TAGS = (15,) + (14,) * len(HWQ_KICK_PLAN)
+    FENDER_MODE = args.fender
 
     try:
         parse_mmio_slots(args.mmio_slots)
+        parse_iomap_dummy(args.iomap_dummy)
     except ValueError as e:
         parser.error(str(e))
 

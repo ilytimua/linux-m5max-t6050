@@ -12,12 +12,16 @@ event-ring pages kept mapped). No Apple data, no per-machine data.
 usage: gen_compute_h.py <agx-local dir> <out dir>
 """
 import hashlib
+import os
 import struct
 import sys
 
 A, OUT = sys.argv[1], sys.argv[2]
 sys.path.insert(0, A)
 sys.path.insert(0, A + "/.offline/pyl")
+# GRAVITY_PROXYCLIENT: a Gravity m1n1 checkout's proxyclient dir (Python >= 3.10, `pip install construct`)
+if os.environ.get("GRAVITY_PROXYCLIENT"):
+    sys.path.insert(0, os.environ["GRAVITY_PROXYCLIENT"])
 from m1n1.drm_shim import (g17g, g17g_backend as backend, g17g_compute as compute,  # noqa: E402
                            g17g_defaults as gd, g17g_initdata as gi, g17g_postcontrol as pc, g17g_uat as gu)
 from m1n1.drm_shim.g17g_compute_queue import PREEMPT_ARENA, compute_wave  # noqa: E402

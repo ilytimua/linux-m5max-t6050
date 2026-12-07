@@ -1,0 +1,12 @@
+#!/bin/sh
+# agx-local: T6050 GPU identity through the Gravity backend's T6050 profile (run as: j gp-info)
+# Reads sgx ID/count/core-mask registers and the ADT; writes nothing but the GPU power-on.
+OUT=/root/agx-info.log
+D=/mnt/esp/j714c/agx
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$D:$D/pylib" GRAVITY_PROXYCLIENT="$D/pylib" \
+  python3 "$D/t6050_profile.py" info "$@" > "$OUT" 2>&1
+rc=$?
+cat "$OUT"
+sync
+echo "saved: $OUT (rc=$rc)"
+exit "$rc"

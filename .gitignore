@@ -21,3 +21,7 @@ __pycache__/
 *.cmd
 Module.symvers
 modules.order
+# GPU: chip constants generated from your own macOS data; macOS test program binaries
+/work/agx-local/g17x_initdata_chip.py
+/work/agx-macos/add64
+/work/agx-macos/oracle

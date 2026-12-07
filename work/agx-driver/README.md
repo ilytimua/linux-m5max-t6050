@@ -67,13 +67,14 @@ Two inputs come from the machine's own macOS install. They are not distributed h
 
 1. **`agx_initdata_chip.h`** holds the chip tables for InitData. They come from an InitData dump taken
    under macOS and from coefficient tables of the macOS GPU driver. `gen_chip_h.py` writes the header
-   from local, unpublished modules.
+   from the chip constants (`work/agx-local/gen_chip_consts.py`).
 2. **`g17x-support.bin`** is the 4-page pipeline-support region that the macOS driver sets up for compute
    pipelines. The add kernel calls a helper in it. Two attempts without it failed: with no helper call,
    work 0 faulted at VA 0; with Gravity's helper relocated, the firmware crashed. The test loads this region
-   at runtime from an input image (`agx-compute-in.bin`), built by a local script.
+   at runtime from an input image (`agx-compute-in.bin`), built by `work/agx-local/gen_compute_inputs.py`.
 
-There is no extraction guide yet. Replacing the support region with our own is planned.
+[`docs/t6050/gpu-extract.md`](../../docs/t6050/gpu-extract.md) shows how to make both from your own macOS. On the author's machine that chain reproduces the validated inputs byte for byte. Replacing the support region with our own is planned.
+
 Perf-state, voltage and calibration values are read at runtime from the device tree. They are never
 hard-coded.
 

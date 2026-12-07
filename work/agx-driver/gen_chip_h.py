@@ -9,6 +9,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL = os.path.abspath(os.path.join(HERE, "..", "agx-local"))
 sys.path.insert(0, os.path.join(LOCAL, ".offline", "pyl"))
 sys.path.insert(1, LOCAL)
+# GRAVITY_PROXYCLIENT: a Gravity m1n1 checkout's proxyclient dir (Python >= 3.10, `pip install construct`)
+if os.environ.get("GRAVITY_PROXYCLIENT"):
+    sys.path.insert(0, os.environ["GRAVITY_PROXYCLIENT"])
 
 from m1n1.drm_shim import g17g_initdata as gi  # noqa: E402
 from m1n1.drm_shim import g17g_uat as gu  # noqa: E402

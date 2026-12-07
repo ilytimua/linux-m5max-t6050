@@ -233,6 +233,166 @@ class Ext4Reader:
         return self.read_inode(cur_ino)
 
 
+JBD2_MAGIC = 0xC03B3998
+JBD2_DESCRIPTOR, JBD2_COMMIT, JBD2_SB_V1, JBD2_SB_V2, JBD2_REVOKE = 1, 2, 3, 4, 5
+JBD2_INCOMPAT_64BIT, JBD2_INCOMPAT_CSUM_V2, JBD2_INCOMPAT_CSUM_V3 = 0x2, 0x8, 0x10
+JBD2_FLAG_ESCAPE, JBD2_FLAG_SAME_UUID, JBD2_FLAG_LAST_TAG = 0x1, 0x2, 0x8
+
+
+def _extent_map(fs, inode):
+    """(logical block, physical block, count) runs of an extent-mapped inode (no data read)."""
+    runs = []
+
+    def walk(node):
+        magic, entries, _, depth, _ = struct.unpack_from("<HHHHI", node, 0)
+        if magic != EXT4_EXT_MAGIC:
+            raise ValueError("bad extent header in journal inode")
+        for i in range(entries):
+            if depth == 0:
+                lblk, ln, hi, lo = struct.unpack_from("<IHHI", node, 12 + i * 12)
+                if ln > 32768:
+                    ln -= 32768
+                runs.append((lblk, (hi << 32) | lo, ln))
+            else:
+                _, lo, hi, _ = struct.unpack_from("<IIHH", node, 12 + i * 12)
+                walk(fs.r.read(((hi << 32) | lo) * fs.block_size, fs.block_size))
+    walk(inode["i_block"])
+    return runs
+
+
+def journal_overlay(fs, raw_sb, info=None):
+    """Committed-but-not-checkpointed blocks from the ext4 journal (jbd2), as {fs block: bytes}.
+
+    A file written and fsync'ed just before a freeze is only in the journal: its directory entry,
+    inode and extent blocks are there, not yet in their home locations. Mirrors jbd2 recovery's
+    replay pass (descriptor + data blocks, revoke, commit); read only, nothing is written back.
+    """
+    inum = struct.unpack_from("<I", raw_sb, 0xE0)[0]
+    if not inum:
+        return {}, "no internal journal"
+    jinode = fs.read_inode(inum)
+    if not jinode["flags"] & EXT4_EXTENTS_FL:
+        return {}, "journal inode is not extent mapped (unsupported)"
+    runs = _extent_map(fs, jinode)
+    bs = fs.block_size
+
+    def jblock(i):
+        for lblk, pblk, n in runs:
+            if lblk <= i < lblk + n:
+                return fs.r.read((pblk + i - lblk) * bs, bs)
+        raise ValueError(f"journal block {i} unmapped")
+
+    jsb = jblock(0)
+    magic, btype = struct.unpack_from(">II", jsb, 0)
+    if magic != JBD2_MAGIC or btype not in (JBD2_SB_V1, JBD2_SB_V2):
+        return {}, "no jbd2 superblock"
+    jbs, maxlen, first, sequence, start = struct.unpack_from(">IIIII", jsb, 0x0C)
+    incompat = struct.unpack_from(">I", jsb, 0x28)[0] if btype == JBD2_SB_V2 else 0
+    if jbs != bs:
+        return {}, f"journal block size {jbs} != fs {bs}"
+    if info is not None:
+        fc = struct.unpack_from(">I", jsb, 0x54)[0] if btype == JBD2_SB_V2 else 0
+        info.append(f"jsb: v{btype - 2} maxlen {maxlen} first {first} sequence {sequence} start {start} "
+                    f"incompat {incompat:#x} fc_blocks {fc} extents {len(runs)}")
+        seen = {}
+        for j in range(1, maxlen):
+            h = jblock(j)
+            mm, tt, ss = struct.unpack_from(">III", h, 0)
+            if mm == JBD2_MAGIC and tt in (JBD2_DESCRIPTOR, JBD2_COMMIT, JBD2_REVOKE):
+                seen.setdefault(ss, []).append((j, tt))
+        for ss in sorted(seen):
+            if ss >= sequence - 2:
+                info.append(f"  seq {ss}: " + " ".join(f"{j}:{'DCxxR'[tt - 1]}" for j, tt in seen[ss][:40]))
+        info.append(f"  headers seen for {len(seen)} sequence(s), min {min(seen) if seen else '-'} "
+                    f"max {max(seen) if seen else '-'}")
+    if start == 0:
+        return {}, "journal clean (nothing to replay)"
+    is64 = bool(incompat & JBD2_INCOMPAT_64BIT)
+    csum3, csum2 = bool(incompat & JBD2_INCOMPAT_CSUM_V3), bool(incompat & JBD2_INCOMPAT_CSUM_V2)
+    if csum3:
+        tag_bytes = 16
+    else:
+        tag_bytes = 12 + (2 if csum2 else 0) - (0 if is64 else 4)
+    tail = 4 if (csum2 or csum3) else 0
+
+    def nxt(i):
+        i += 1
+        return first if i >= maxlen else i
+
+    overlay, pending, revoked = {}, {}, set()
+    i, seq, done, steps = start, sequence, 0, 0
+    while steps < maxlen:
+        steps += 1
+        blk = jblock(i)
+        m, t, s_ = struct.unpack_from(">III", blk, 0)
+        if m != JBD2_MAGIC or s_ != seq:
+            if info is not None:
+                info.append(f"  stop at journal block {i}: magic {'ok' if m == JBD2_MAGIC else 'no'} "
+                            f"type {t} seq {s_} (expected {seq})")
+            break
+        if t == JBD2_DESCRIPTOR:
+            pos, tags = 12, []
+            while pos + tag_bytes <= bs - tail:
+                if csum3:
+                    lo, flags, hi, _ = struct.unpack_from(">IIII", blk, pos)
+                else:
+                    lo, _, flags = struct.unpack_from(">IHH", blk, pos)
+                    hi = struct.unpack_from(">I", blk, pos + 8)[0] if is64 else 0
+                tags.append((((hi << 32) | lo) if is64 else lo, flags))
+                pos += tag_bytes
+                if not flags & JBD2_FLAG_SAME_UUID:
+                    pos += 16
+                if flags & JBD2_FLAG_LAST_TAG:
+                    break
+            if info is not None:
+                info.append(f"  seq {seq} descriptor @{i}: fs blocks " + " ".join(str(b) for b, _ in tags))
+            for fsblk, flags in tags:
+                i = nxt(i)
+                data = bytearray(jblock(i))
+                if flags & JBD2_FLAG_ESCAPE:
+                    struct.pack_into(">I", data, 0, JBD2_MAGIC)
+                pending[fsblk] = bytes(data)
+        elif t == JBD2_REVOKE:
+            used = struct.unpack_from(">I", blk, 12)[0]
+            rsz = 8 if is64 else 4
+            for off in range(16, min(used, bs), rsz):
+                revoked.add(struct.unpack_from(">Q" if is64 else ">I", blk, off)[0])
+        elif t == JBD2_COMMIT:
+            for b in revoked:  # jbd2: a revoke in T cancels B in every transaction <= T
+                overlay.pop(b, None)
+                pending.pop(b, None)
+            overlay.update(pending)
+            pending, revoked = {}, set()
+            seq += 1
+            done += 1
+        else:
+            if info is not None:
+                info.append(f"  stop at journal block {i}: unknown type {t}")
+            break
+        i = nxt(i)
+    return overlay, f"{done} committed transaction(s) replayed, {len(overlay)} block(s) overlaid"
+
+
+class OverlayReader:
+    """Raw reads with journal blocks substituted at block granularity."""
+
+    def __init__(self, raw, overlay, block_size):
+        self.raw, self.overlay, self.bs = raw, overlay, block_size
+
+    def read(self, offset, size):
+        data = bytearray(self.raw.read(offset, size))
+        if not self.overlay or size <= 0:
+            return bytes(data)
+        bs = self.bs
+        for blk in range(offset // bs, (offset + size - 1) // bs + 1):
+            jb = self.overlay.get(blk)
+            if jb is None:
+                continue
+            s0, s1 = max(offset, blk * bs), min(offset + size, (blk + 1) * bs)
+            data[s0 - offset:s1 - offset] = jb[s0 - blk * bs:s1 - blk * bs]
+        return bytes(data)
+
+
 def _restore_sudo_owner(path):
     uid_s = os.environ.get("SUDO_UID")
     gid_s = os.environ.get("SUDO_GID")
@@ -251,11 +411,40 @@ def main():
     parser.add_argument("--src", default=DEFAULT_SRC, help=f"Path inside ext4 (default: {DEFAULT_SRC})")
     parser.add_argument("--out", default=DEFAULT_OUT, help=f"Output file on macOS (default: {DEFAULT_OUT})")
     parser.add_argument("--ls", metavar="DIR", help="List directory inside ext4 instead of copying")
+    parser.add_argument("--journal-info", action="store_true",
+                        help="Print the journal layout and the /root directory's blocks (no values), then exit")
+    parser.add_argument("--no-journal", action="store_true",
+                        help="Do not overlay committed ext4 journal blocks (files fsync'ed before a freeze need it)")
     args = parser.parse_args()
 
     try:
         with AlignedReader(args.dev) as r:
             fs = Ext4Reader(r)
+            if not args.no_journal:
+                info = [] if args.journal_info else None
+                try:
+                    overlay, note = journal_overlay(fs, r.read(EXT4_SUPER_OFFSET, 1024), info)
+                    if overlay:
+                        fs.r = OverlayReader(r, overlay, fs.block_size)
+                    print(f"journal: {note}", file=sys.stderr)
+                except Exception as e:  # never let journal parsing block the plain read
+                    print(f"journal: not replayed ({e})", file=sys.stderr)
+            if args.journal_info:
+                print("\n".join(info or []))
+                d = os.path.dirname(args.src) or "/"
+                dino = fs.resolve_path(d)
+                g, idx = (dino["ino"] - 1) // fs.inodes_per_group, (dino["ino"] - 1) % fs.inodes_per_group
+                iblk = (fs._group_inode_table_offset(g) + idx * fs.inode_size) // fs.block_size
+                ov = getattr(fs.r, "overlay", {})
+                print(f"{d}: inode {dino['ino']} in fs block {iblk} (overlaid: {iblk in ov}), "
+                      f"size {dino['size']}, extents {dino['flags'] & EXT4_EXTENTS_FL != 0}")
+                if dino["flags"] & EXT4_EXTENTS_FL:
+                    for lb, pb, n in _extent_map(fs, dino):
+                        print(f"  dir blocks {lb}+{n} at fs {pb} (overlaid: {[b for b in range(pb, pb + n) if b in ov]})")
+                names = [n for n, _, _ in fs.list_dir(dino["ino"]) if n not in (".", "..")]
+                print(f"  {len(names)} entries; matching '{os.path.basename(args.src)}': "
+                      f"{[n for n in names if n.startswith(os.path.basename(args.src).split('.')[0])]}")
+                return 0
             vol = fs.volume_name or "(no label)"
             if args.ls:
                 target = fs.resolve_path(args.ls)
