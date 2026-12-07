@@ -11,3 +11,13 @@
 *-pmp-tunables.dtsi
 __pycache__/
 .DS_Store
+# GPU driver: generated machine-data header, generated host-test golden data, build outputs
+/work/agx-driver/agx_initdata_chip.h
+/work/agx-driver/agx_compute_golden.h
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order

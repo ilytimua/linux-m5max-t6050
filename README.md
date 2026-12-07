@@ -41,7 +41,7 @@ bug report, everything would have been much harder.
 | SPMI Gen4 + USB-C PD, USB 2.0 (DWC3) | works |
 | Internal keyboard (MTP + dockchannel) | works; trackpad in progress |
 | PMP coprocessor | boots and runs |
-| GPU | first compute command runs (64-float add, result verified) from Linux user space via a port of Gravity Linux's drm-shim firmware backend; no kernel driver, render or Vulkan yet |
+| GPU | compute through our own kernel driver `agx_g17x` (`work/agx-driver/`, asahi UAPI): 4200 of 4200 add works exact, about 1 ms each; firmware transport derived from Gravity Linux's drm-shim; no render, Mesa or Vulkan yet |
 | USB 3 / Thunderbolt / DisplayPort, Wi-Fi, audio, camera | not done |
 
 Details per component: [docs/t6050/](docs/t6050/README.md) (English).
@@ -56,6 +56,7 @@ Details per component: [docs/t6050/](docs/t6050/README.md) (English).
   (`make_standalone.sh`, `make_stage1.sh`), Fedora rootfs (`make_rootfs.sh`), install and test
   notes (`INSTALL_*.md`, `TEST_*.md`), m1n1 proxy scripts (`t6050_*.py`, `pc_*.sh`).
 - `kernel/rootfs/bin/` — test probes run on the device (SMP, cpufreq, NVMe, GPU bring-up).
+- `work/agx-driver/` — the experimental GPU kernel driver and its tests (see its README).
 - `out/` — first m1n1 install and host setup notes, udev rule.
 - `work/README.md` — the full bring-up log (in Russian), `work/tools/` — ADT helpers.
 
@@ -86,4 +87,4 @@ disassembled Apple code. Files that need such data are generated locally from yo
 пишите им об ошибках этого кода. Огромное спасибо разработчикам Asahi Linux: без их базовых
 драйверов и их баг-репорта в Apple о запуске ядер на M5 Pro/Max/Ultra всё было бы гораздо
 сложнее. Работают: загрузка без ПК, 18 ядер, cpufreq, NVMe, SMC, USB 2.0, клавиатура; на GPU
-выполняется первая вычислительная команда (пока из пространства пользователя, без драйвера ядра). Журнал всех шагов — `work/README.md`.
+вычисления идут через собственный драйвер ядра `agx_g17x` (4200 из 4200 работ без ошибок; рендера и Mesa пока нет). Журнал всех шагов — `work/README.md`.

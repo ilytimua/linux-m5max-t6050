@@ -1,6 +1,6 @@
 # GPU (G17, `gpu,t6050`)
 
-Status (2026-12-06): the **first compute command runs** on the GPU (see [First compute](#first-compute-2026-12-06) at the end). There is no kernel driver, render or Vulkan yet. The hardware inventory below comes from the ADT and kext metadata; `kernel/t6050_gpu_probe.py` is the first read-only MMIO check.
+Status (2026-12-07): compute runs through our own kernel driver `agx_g17x` (see [Kernel driver](#kernel-driver-agx_g17x-2026-12-07) at the end). There is no render, Mesa or Vulkan yet. The hardware inventory below comes from the ADT and kext metadata; `kernel/t6050_gpu_probe.py` is the first read-only MMIO check.
 
 ## Blocks
 
@@ -335,3 +335,25 @@ A 64-float add ran on the GPU from Linux user space. All 64 result words matched
 - Read the per-submission values (register `0x14028`, the work-item status fields) the way the macOS driver
   computes them.
 - Then a kernel driver, render and Vulkan.
+
+## Kernel driver `agx_g17x` (2026-12-07)
+
+Compute now runs through our own kernel driver, `work/agx-driver/`, without the m1n1 proxy or Python. It is
+an out-of-tree DRM driver with the upstream `asahi` UAPI on a render node. See
+[`work/agx-driver/README.md`](../../work/agx-driver/README.md).
+
+Device results:
+- **GEM and VMs (run 3).** `agx_vm_test` passes 43 checks of create, mmap, bind, partial unbind and replace.
+  200 create/bind/destroy cycles leak no memory.
+- **Compute (run 5).** `agx_compute_test` submits 4200 add works (64 floats each, new inputs each time).
+  All 4200 outputs are bit-exact. The firmware queue is recreated 33 times along the way. Each work takes
+  about 1 ms, and the transport setup at queue creation takes 5 ms.
+- **An empty queue works on G17X.** The first work can go straight to an empty transport. Gravity's
+  first-work graph is not needed.
+
+Still open:
+- the zero pages of Gravity's user-range layout are bound by the test (work 0 faults at `0x10000018000`
+  without them);
+- submit is synchronous, with one queue per firmware boot;
+- the add kernel needs the pipeline-support region that macOS sets up;
+- there is no render.
