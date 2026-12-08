@@ -51,18 +51,8 @@ def main():
     extra = sorted(set(imgs) - set(want))
     if extra:
         print("note: private graph pages not exported:", len(extra))
-    # The validated waves ran on top of phase 1's caller topology: Gravity's user-range context-1 pages stayed
-    # mapped (run 4: work 0 faulted at 0x10000018000, a zero read-only page of that topology). Map the same
-    # pages, zero-filled, with Gravity's read-only set.
-    from m1n1.drm_shim import g17g_compute as gc
-    gro = set(gc.expand_compute_context1_read_only_dvas())
-    topo = [va for va in map(int, build_add_compute_graph()["context1_dvas"])
-            if not 0x7200000000 <= va < 0x7300000000 and va not in want]
-    for va in topo:
-        imgs[va] = bytes(PAGE)
-        if va in gro:
-            ro.add(va)
-    want += topo
+    # Gravity's user-range zero pages (driver run 4: work 0 faulted at 0x10000018000 without them) are the
+    # driver's now: it maps them at queue creation (agx_compute.c, agx_fixed_runs) and refuses binds there.
     cdm_base = wg["cdm_addresses"][0]
     cdm_end = cdm_base + wg["cdm_size"]
     if not BASE + 0x10000 <= cdm_base < cdm_end <= BASE + 0x10000 + PAGE:

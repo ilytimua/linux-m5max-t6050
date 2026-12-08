@@ -5,8 +5,8 @@
 | | |
 |---|---|
 | Document | G17X_COMPUTE_SPEC |
-| Revision | 0.2 (draft) |
-| Date | 2026-12-07 |
+| Revision | 0.3 (draft) |
+| Date | 2026-12-08 |
 | Status | Working draft. Describes a validated reference implementation; not a complete hardware description. |
 | Hardware | MacBook Pro, M5 Max (SoC T6050), GPU generation G17X, 4 GPU clusters |
 | Firmware | GPU firmware shipped with macOS 27.3 (build 26C5035r) |
@@ -214,11 +214,12 @@ Firmware objects live in the firmware VA space. Compute work runs in **GPU conte
 | `0x7200448000 + k × 0x208000`, k = 0..10 | 128 each | 11 backing blocks of 2 MiB for USC private memory | RW |
 | `0x7201B00000` (first work) / `0x7201C00000` (chain) | 32 | scratch window (§12) | RW, zeroed |
 | `0x10000000000` | 4 | pipeline-support region (§16) | RO, executable |
+| `0x10000018000` | 1 | zero page, read by the GPU (driver run 4 faulted there without it) | RO |
 | `0x100000C8000` | 2 | CDM stream of the first work (§14) | RO, executable |
 | `0x100000F8000` | 3 | resource area of the first work (§13) | RW |
 | `0x2FFFFFF8000` | 1 | zero page | — |
 
-Gravity's first-compute topology defines the full run list (`COMPUTE_CONTEXT1_RUNS`). The validated implementation adds the scratch window.
+Gravity's first-compute topology defines the full run list (`COMPUTE_CONTEXT1_RUNS`). The validated implementation adds the scratch window. Of the topology's 59 other user-range pages, only `0x10000018000` is needed (driver runs 6–12). Unmapped shader loads read zero, so the other zero pages make no difference. [DEV]
 
 Two mapping rules apply:
 
@@ -279,6 +280,19 @@ A work is complete when all three of these hold:
 - a ring-0 entry for it exists.
 
 The strict test (§18) requires all three. The firmware links completed scheduler records into its job list and leaves them there. Unlinking them from the host made no difference on G17X (§20).
+
+**Fence rule.** A host that waits for a work MUST NOT treat the status stamps as the point where the output is visible. Driver run 11 timed each signal against the moment the output appeared (poll interval about 9 µs, 4193 works):
+
+| Signal | Before the output | Typical timing |
+|---|---|---|
+| status stamps (`+0xF7C`/`+0xF84`, descriptor `+0xF2C`) | 4191 | 5–60 µs before |
+| queue retirement (channel-8 cursors, pointer block) | 4191 | 5–60 µs before |
+| CDM status register (§17) back to 0 | all | 50–100 µs before |
+| shared support `+0x74` | 121 | about the same time |
+| firmware event message (EP `0x20`, tag `0x42`) | 4070 | about the same time, at most 178 µs before |
+| ring-0 write position (§7) = ordinal mod `0x800` | 2 | 100–250 µs after |
+
+In the two works where ring 0 came first, the output appeared 3.7 and 4.0 ms after the status stamps, together with the event message. The host SHOULD wait for the status stamps, for the ring-0 write position to reach the work's ordinal, and for one event message after the work was published. With that rule, driver run 12 had no late output in 4200 works. With the status stamps alone, runs 6–9 had late outputs in up to 814 of 4200 works, by up to 26 µs. [DEV] Why the output trails the stamps is not known. A constant flush ID (§9.3 #27) reduced but did not remove the late outputs (run 9).
 
 ## 9. Work item (selector 3)
 
@@ -679,8 +693,10 @@ The checker itself was tested offline with seven injected faults, all caught:
 | 72 | 4097 | 0..32 | OK |
 | 73a, 73 | 4097 each | 0..32 | OK |
 | driver run 5 | 4200 | 0..33 | OK: kernel driver `agx_g17x`, one work per submit, first work on an empty transport |
+| driver runs 6–9 | 4200 | 0..33 | results correct, but up to 814 outputs late by up to 26 µs (status-only fence); one driver page is enough |
+| driver run 12 | 4200 | 0..33 | OK, no late output: fence of §8.4, one driver page |
 
-Runs 72, 73a and 73 passed on three separate boots. Driver run 5 used the kernel driver (`work/agx-driver/`) instead of the m1n1 proxy: about 1 ms per work including the CPU check, and the transport setup took 5 ms. It also showed that the first work can go straight to an empty transport, without Gravity's first-work graph. It needed Gravity's zero user-range pages to be mapped: without them, work 0 faulted at `0x10000018000`. Time per work in runs 70 and 72: minimum 2.4–2.5 ms, average 3.0–3.1 ms, maximum 6.9–7.6 ms. No work took more than 50 ms. There were no UAT faults. Event ring 0 wrapped twice per chain.
+Runs 72, 73a and 73 passed on three separate boots. Driver run 5 used the kernel driver (`work/agx-driver/`) instead of the m1n1 proxy: about 1 ms per work including the CPU check, and the transport setup took 5 ms. It also showed that the first work can go straight to an empty transport, without Gravity's first-work graph. It needed Gravity's zero user-range pages to be mapped: without them, work 0 faulted at `0x10000018000`. Run 12 maps only that page (§6.2) and uses the fence of §8.4. Time per work in runs 70 and 72: minimum 2.4–2.5 ms, average 3.0–3.1 ms, maximum 6.9–7.6 ms. No work took more than 50 ms. There were no UAT faults. Event ring 0 wrapped twice per chain.
 
 **Scope of this result.** These runs used reference-compiler shaders and the reference pipeline-support region, both local only. This proves the *protocol* in §5–§14. It does not yet prove an Apple-free stack (§16.5, §20).
 
@@ -756,3 +772,4 @@ Ordered by how much they block a redistributable kernel driver.
 |---|---|---|
 | 0.1 | 2026-12-07 | First draft: protocol as validated by runs 66–73 |
 | 0.2 | 2026-12-07 | Kernel-driver run 5; InitData template dependency reduced to chip constants; published |
+| 0.3 | 2026-12-08 | One fixed user-range page (§6.2); completion fence rule (§8.4); driver runs 6–12 |

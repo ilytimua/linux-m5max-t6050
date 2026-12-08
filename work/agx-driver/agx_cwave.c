@@ -316,9 +316,15 @@ struct regs {
     u64 v[40];
 };
 
+/*
+ * Flush ID in 0x10201/0x10428 (low 6 bits; context ID from bit 8). -1: Gravity's form, the work's local index
+ * in its queue epoch (it exceeds 6 bits from local index 64 on). 0..63: that constant ID for every work.
+ */
+int agx_cw_flush_id = -1;
+
 static void build_registers(struct regs *r, u64 resource, u64 cdm, u64 robustness, u64 ident, u32 local)
 {
-    const u64 context_work = (1ULL << 8) | local;
+    const u64 context_work = (1ULL << 8) | (agx_cw_flush_id >= 0 ? ((u32)agx_cw_flush_id & 0x3FU) : local);
     const struct { u32 reg; u64 val; } t[40] = {
         { 0x1A510, resource },
         { 0x1A420, cdm },
@@ -617,5 +623,6 @@ int agx_cw_build(const struct agx_cw_addrs *prev, u64 completed, u64 cdm_base, u
     w->descriptor = desc_high;
     w->status_a = status_a;
     w->status_b = status_b;
+    w->shared = shared_control;
     return b.err;
 }

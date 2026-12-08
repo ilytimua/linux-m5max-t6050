@@ -180,6 +180,8 @@ struct agx_vm_binding {
     struct drm_gem_object *obj;  /* holds one reference and one pin */
 };
 
+#define AGX_VM_FIXED_MAX        32U
+
 struct agx_vm {
     struct kref refcount;
     struct agx_g17x_dev *gdev;
@@ -195,6 +197,9 @@ struct agx_vm {
     struct xarray priv;          /* kernel-range pages, index = VA >> 14 */
     struct list_head bindings;   /* user-range bindings */
     struct mutex lock;
+    /* Driver-owned pages in the user range (agx_vm_map_fixed): user binds may not touch them. */
+    struct { u64 va, len; } fixed[AGX_VM_FIXED_MAX];
+    u32 nfixed;
 };
 
 struct agx_bo {
@@ -292,6 +297,7 @@ void agx_vm_get(struct agx_vm *vm);
 void agx_vm_put(struct agx_vm *vm);
 struct agx_vm *agx_vm_lookup(struct drm_file *file, u32 vm_id);
 int agx_vm_map_priv(struct agx_vm *vm, u64 va, u32 npages, bool writable);
+int agx_vm_map_fixed(struct agx_vm *vm, u64 va, u32 npages, bool writable);
 int agx_vm_write_priv(struct agx_vm *vm, u64 va, const void *src, size_t len);
 int agx_vm_read_priv(struct agx_vm *vm, u64 va, void *dst, size_t len);
 int agx_vm_ensure_priv(struct agx_vm *vm, u64 va, u64 len);

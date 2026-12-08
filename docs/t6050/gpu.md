@@ -819,9 +819,16 @@ Device results:
 - **An empty queue works on G17X.** The first work can go straight to an empty transport. Gravity's
   first-work graph is not needed.
 
+**Driver-owned page and completion fence (runs 6–12, 2026-12-08).**
+- The driver now maps the one user-range zero page the GPU needs, `0x10000018000`, at queue creation. The
+  other 58 zero pages of Gravity's layout are not needed: unmapped shader loads read zero.
+- Runs 6–9 found a race: `SUBMIT` returned up to 26 µs before the output was visible, in up to 814 of 4200
+  works. A timing probe (runs 10–11) showed that the status stamps, the queue retirement and the CDM status
+  register all come before the output. Ring 0's write position comes after it, and the firmware's event
+  message comes about with it. The driver now waits for both (spec §8.4).
+- **Run 12:** 4200 of 4200 works correct, none late, about 0.94 ms per work.
+
 Still open:
-- the zero pages of Gravity's user-range layout are bound by the test (work 0 faults at `0x10000018000`
-  without them);
 - submit is synchronous, with one queue per firmware boot;
 - the add kernel needs the pipeline-support region that macOS sets up;
 - there is no render.

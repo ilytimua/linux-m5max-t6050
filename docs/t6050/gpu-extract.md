@@ -44,7 +44,8 @@ The extractor picks the one 64 KiB region that holds Gravity's helper at `+0xCC0
 the 16 G17X block positions. If it finds none, run `add64` again.
 
 Build the compute test's input image. It holds Gravity's add kernel with the G17X changes, its CDM stream,
-resource and buffers, Gravity's zero user-range pages and your support region:
+resource and buffers, and your support region (10 pages). The driver maps the one zero page the GPU also
+needs itself:
 
 ```sh
 python3 work/agx-local/gen_compute_inputs.py g17x-support.bin agx-compute-in.bin

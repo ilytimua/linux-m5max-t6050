@@ -58,11 +58,14 @@ struct agx_cw_wave {
     u64 event;                   /* selector-14 record */
     u64 descriptor;              /* selector-3 record (firmware VA) */
     u64 status_a, status_b;      /* completion stamps */
+    u64 shared;                  /* shared support object of the work (completion counter at +0x74) */
 };
 
 void agx_cw_initial_addrs(struct agx_cw_addrs *a);
 struct agx_cw_retire agx_cw_transport_state(u64 completed);
 /* One command, completing ordinal completed+1. Returns 0 or -EINVAL. */
+extern int agx_cw_flush_id;
+
 int agx_cw_build(const struct agx_cw_addrs *prev, u64 completed, u64 cdm_base, u64 cdm_end,
                  struct agx_cw_wave *w);
 

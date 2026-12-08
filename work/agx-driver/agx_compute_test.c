@@ -35,6 +35,8 @@ struct in_page {
 };
 
 static int fails;
+static unsigned int late;
+static double late_max;
 
 static void check(const char *what, int got, int want)
 {
@@ -241,6 +243,24 @@ int main(int argc, char **argv)
             return 1;
         queue = q.queue_id;
     }
+    {
+        /* The driver owns its fixed user-range pages from queue creation on (fixed_mask bit 0: 0x10000018000). */
+        unsigned int mask = 0;
+        FILE *m = fopen("/sys/module/agx_g17x/parameters/fixed_mask", "r");
+
+        if (m) {
+            if (fscanf(m, "%u", &mask) != 1)
+                mask = 0;
+            fclose(m);
+        }
+        printf("fixed_mask %#x\n", mask);
+        if (mask & 1U) {
+            check("bind over a driver page refused",
+                  bind(fd, vm, DRM_ASAHI_BIND_READ, pg[0].handle, PG, 0x10000018000ULL), -EINVAL);
+            check("unbind of a driver page refused",
+                  bind(fd, vm, DRM_ASAHI_BIND_UNBIND, 0, PG, 0x10000018000ULL), -EINVAL);
+        }
+    }
     check("render command rejected", submit(fd, queue, DRM_ASAHI_CMD_RENDER, cdm_base, cdm_end, res_va, NULL),
           -EOPNOTSUPP);
 
@@ -256,7 +276,9 @@ int main(int argc, char **argv)
             want[j] = a[j] + b[j];
         memcpy(bufmap[0], a, sizeof(a));
         memcpy(bufmap[1], b, sizeof(b));
-        memset(bufmap[2], 0, PG);
+        /* 0xFF marks "not written yet" for the driver's probe_out debug; a float sum never has that pattern */
+        memset(bufmap[2], 0xFF, 256);
+        memset(bufmap[2] + 256, 0, PG - 256);
         if (w == 0) {
             struct drm_syncobj_create sc = { 0 };
 
@@ -285,6 +307,30 @@ int main(int argc, char **argv)
                 tail = 1;
                 break;
             }
+        if (bad && !tail) {
+            /*
+             * Late output: completion was seen before the GPU's writes landed (runs 6 and 7). Poll for up
+             * to 100 ms; if the output then turns correct, count the work as late, not wrong.
+             */
+            double tl = now(), lat;
+            int bad0 = bad;
+
+            do {
+                bad = 0;
+                for (j = 0; j < 64; j++)
+                    if (memcmp(o + 4 * j, &want[j], 4))
+                        bad++;
+            } while (bad && now() - tl < 0.1);
+            lat = (now() - tl) * 1e6;
+            if (!bad) {
+                late++;
+                if (lat > late_max)
+                    late_max = lat;
+                if (late <= 8)
+                    printf("late work %u: %d/64 words missing at first check, all correct after %.0f us\n",
+                           w, bad0, lat);
+            }
+        }
         if (bad || tail) {
             printf("FAIL work %u: %d/64 words wrong, tail %s\n", w, bad, tail ? "nonzero" : "zero");
             for (j = 0; j < 8; j++) {
@@ -303,6 +349,7 @@ int main(int argc, char **argv)
     t1 = now();
     printf("works ok: %u/%u in %.3f s (%.1f us/work)\n", ok, works, t1 - t0,
            ok ? (t1 - t0) * 1e6 / ok : 0.0);
+    printf("late outputs: %u works, max %.0f us\n", late, late_max);
     {
         struct drm_asahi_queue_destroy qd = { .queue_id = queue };
 

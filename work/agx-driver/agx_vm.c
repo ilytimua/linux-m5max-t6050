@@ -8,7 +8,8 @@
  * Gravity Linux's G17G drm-shim (https://github.com/ADevWithAnIdea/m1n1, GPL-2.0-only).
  *
  * The VA range [kernel_start, kernel_end) chosen at VM creation belongs to the driver: user binds may
- * not touch it, and the driver maps its own private pages there (agx_vm_map_priv).
+ * not touch it, and the driver maps its own private pages there (agx_vm_map_priv). The driver can also
+ * own fixed pages in the user range (agx_vm_map_fixed), which user binds may not touch either.
  */
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -228,6 +229,8 @@ static bool agx_ranges_overlap(u64 a, u64 alen, u64 b, u64 blen)
     return a < b + blen && b < a + alen;
 }
 
+static bool vm_fixed_overlap(const struct agx_vm *vm, u64 va, u64 len);
+
 static int vm_bind_one(struct agx_vm *vm, struct drm_file *file, const struct drm_asahi_gem_bind_op *op)
 {
     struct agx_g17x_dev *gdev = vm->gdev;
@@ -253,7 +256,7 @@ static int vm_bind_one(struct agx_vm *vm, struct drm_file *file, const struct dr
         if (op->flags != DRM_ASAHI_BIND_UNBIND || op->handle || op->offset)
             return -EINVAL;
         mutex_lock(&vm->lock);
-        rc = vm_unbind_range(vm, op->addr, end);
+        rc = vm_fixed_overlap(vm, op->addr, op->range) ? -EINVAL : vm_unbind_range(vm, op->addr, end);
         agx_uat_tlb_inval_ctx(gdev, vm->context_id);
         mutex_unlock(&vm->lock);
         return rc;
@@ -298,7 +301,8 @@ static int vm_bind_one(struct agx_vm *vm, struct drm_file *file, const struct dr
     b->flags = op->flags;
 
     mutex_lock(&vm->lock);
-    rc = vm_unbind_range(vm, op->addr, end);  /* a bind replaces what was there */
+    rc = vm_fixed_overlap(vm, op->addr, op->range) ? -EINVAL :
+         vm_unbind_range(vm, op->addr, end);  /* a bind replaces what was there */
     if (!rc)
         rc = agx_pt_map(vm, op->addr, &shmem->pages[op->offset >> AGX_PG_SHIFT], npages,
                           single, writable);
@@ -437,40 +441,88 @@ static bool in_kernel_range(const struct agx_vm *vm, u64 va, u64 len)
     return !check_add_overflow(va, len, &end) && va >= vm->kernel_start && end <= vm->kernel_end;
 }
 
-/* Back npages zeroed pages at va (kernel range only). Pages already present are an error. */
-int agx_vm_map_priv(struct agx_vm *vm, u64 va, u32 npages, bool writable)
+/* Back npages zeroed driver pages from va. Pages already present are an error. Caller holds vm->lock. */
+static int vm_back_pages(struct agx_vm *vm, u64 va, u32 npages, bool writable)
 {
     u32 i;
     int rc = 0;
+
+    for (i = 0; i < npages && !rc; i++) {
+        u64 pva = va + ((u64)i << AGX_PG_SHIFT);
+        struct page *pg;
+
+        if (xa_load(&vm->priv, pva >> AGX_PG_SHIFT))
+            return -EEXIST;
+        pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!pg)
+            return -ENOMEM;
+        agx_dc_civac_range(page_address(pg), AGX_PAGE_SIZE);
+        rc = xa_err(xa_store(&vm->priv, pva >> AGX_PG_SHIFT, pg, GFP_KERNEL));
+        if (rc) {
+            __free_page(pg);
+            return rc;
+        }
+        rc = agx_pt_map(vm, pva, &pg, 1, false, writable);
+    }
+    /* On failure, pages already stored stay owned by the VM and are freed with it. */
+    return rc;
+}
+
+/* Back npages zeroed pages at va (kernel range only). Pages already present are an error. */
+int agx_vm_map_priv(struct agx_vm *vm, u64 va, u32 npages, bool writable)
+{
+    int rc;
 
     if (va & AGX_PG_MASK || !npages || !in_kernel_range(vm, va, (u64)npages << AGX_PG_SHIFT))
         return -EINVAL;
 
     mutex_lock(&vm->lock);
-    for (i = 0; i < npages && !rc; i++) {
-        u64 pva = va + ((u64)i << AGX_PG_SHIFT);
-        struct page *pg;
+    rc = vm_back_pages(vm, va, npages, writable);
+    agx_uat_tlb_inval_ctx(vm->gdev, vm->context_id);
+    mutex_unlock(&vm->lock);
+    return rc;
+}
 
-        if (xa_load(&vm->priv, pva >> AGX_PG_SHIFT)) {
-            rc = -EEXIST;
-            break;
-        }
-        pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        if (!pg) {
-            rc = -ENOMEM;
-            break;
-        }
-        agx_dc_civac_range(page_address(pg), AGX_PAGE_SIZE);
-        rc = xa_err(xa_store(&vm->priv, pva >> AGX_PG_SHIFT, pg, GFP_KERNEL));
-        if (rc) {
-            __free_page(pg);
-            break;
-        }
-        rc = agx_pt_map(vm, pva, &pg, 1, false, writable);
+static bool vm_fixed_overlap(const struct agx_vm *vm, u64 va, u64 len)
+{
+    u32 i;
+
+    for (i = 0; i < vm->nfixed; i++)
+        if (agx_ranges_overlap(va, len, vm->fixed[i].va, vm->fixed[i].len))
+            return true;
+    return false;
+}
+
+/*
+ * Back npages zeroed pages at a fixed address in the user range. The driver owns them from now on:
+ * later binds and unbinds that touch them fail. Fails with -EBUSY if a user binding is already there.
+ */
+int agx_vm_map_fixed(struct agx_vm *vm, u64 va, u32 npages, bool writable)
+{
+    u64 len = (u64)npages << AGX_PG_SHIFT, end;
+    struct agx_vm_binding *b;
+    int rc = 0;
+
+    if (va & AGX_PG_MASK || !npages || check_add_overflow(va, len, &end) ||
+        va < AGX_VM_START || end > AGX_VM_END ||
+        agx_ranges_overlap(va, len, vm->kernel_start, vm->kernel_end - vm->kernel_start))
+        return -EINVAL;
+
+    mutex_lock(&vm->lock);
+    if (vm->nfixed >= AGX_VM_FIXED_MAX || vm_fixed_overlap(vm, va, len))
+        rc = -ENOSPC;
+    list_for_each_entry(b, &vm->bindings, node)
+        if (!rc && agx_ranges_overlap(va, len, b->addr, b->range))
+            rc = -EBUSY;
+    if (!rc) {
+        /* Reserve the range first, so a failed partial mapping stays out of user binds' reach. */
+        vm->fixed[vm->nfixed].va = va;
+        vm->fixed[vm->nfixed].len = len;
+        vm->nfixed++;
+        rc = vm_back_pages(vm, va, npages, writable);
     }
     agx_uat_tlb_inval_ctx(vm->gdev, vm->context_id);
     mutex_unlock(&vm->lock);
-    /* On failure, pages already stored stay owned by the VM and are freed with it. */
     return rc;
 }
 

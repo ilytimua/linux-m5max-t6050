@@ -16,6 +16,8 @@
 #include <linux/dma-fence-chain.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <drm/drm_file.h>
@@ -33,6 +35,71 @@
 #define AGX_FENCE_TIMEOUT_MS    10000U
 #define AGX_CMDBUF_MAX          0x10000U
 #define AGX_SYNCS_MAX           64U
+
+/*
+ * Fixed user-range pages of context 1, zero-filled, that the driver maps at queue creation.
+ *
+ * These are the user-range runs of Gravity's native first-compute topology (COMPUTE_CONTEXT1_RUNS),
+ * without the pipeline-support region at 0x10000000000 (still bound by userspace), with Gravity's
+ * read-only class where Gravity has it. Without any of them, the first work faults on a read at
+ * 0x10000018000 (driver run 4). Groups, selected by the fixed_mask module parameter:
+ *   bit 0  0x10000018000, 1 page   the page that run 4 faulted on
+ *   bit 1  0x1000001C000, 3 pages  the rest of that read-only run
+ *   bit 2  0x1000000000,  4 pages  read-only run
+ *   bit 3  0x2FFFFFF8000, 1 page   zero page
+ *   bit 4  0x1000018000,  1 page   Gravity's robustness buffer (the driver's works use their own)
+ *   bit 5  0x10000030000.. 49 pages: the buffers of Gravity's own first work
+ */
+struct agx_fixed_run {
+    u64 va;
+    u8 pages;
+    u8 ro;
+    u8 group;
+};
+
+static const struct agx_fixed_run agx_fixed_runs[] = {
+    { 0x10000018000ULL, 1, 1, 0 },
+    { 0x1000001C000ULL, 3, 1, 1 },
+    { 0x1000000000ULL,  4, 1, 2 },
+    { 0x2FFFFFF8000ULL, 1, 0, 3 },
+    { 0x1000018000ULL,  1, 0, 4 },
+    { 0x10000030000ULL, 1, 0, 5 },
+    { 0x10000038000ULL, 1, 0, 5 },
+    { 0x10000040000ULL, 1, 0, 5 },
+    { 0x10000048000ULL, 8, 0, 5 },
+    { 0x10000070000ULL, 8, 0, 5 },
+    { 0x10000098000ULL, 2, 1, 5 },
+    { 0x100000A8000ULL, 2, 0, 5 },
+    { 0x100000B8000ULL, 2, 1, 5 },
+    { 0x100000C8000ULL, 2, 1, 5 },
+    { 0x100000D8000ULL, 2, 1, 5 },
+    { 0x100000E8000ULL, 2, 1, 5 },
+    { 0x100000F8000ULL, 3, 0, 5 },
+    { 0x10000108000ULL, 2, 1, 5 },
+    { 0x10000118000ULL, 2, 0, 5 },
+    { 0x10000128000ULL, 2, 1, 5 },
+    { 0x10000138000ULL, 2, 1, 5 },
+    { 0x10000148000ULL, 2, 1, 5 },
+    { 0x10000158000ULL, 2, 1, 5 },
+    { 0x10000168000ULL, 3, 0, 5 },
+};
+
+/* Run 9: bit 0 alone gave 4200/4200 correct works. Unmapped shader loads read zero anyway (soft faults). */
+static unsigned int fixed_mask = 0x1;
+module_param(fixed_mask, uint, 0444);
+MODULE_PARM_DESC(fixed_mask, "groups of fixed user-range zero pages to map in the compute VM (bits 0-5)");
+
+static int flush_id = -1;
+module_param(flush_id, int, 0444);
+MODULE_PARM_DESC(flush_id, "flush ID for 0x10201/0x10428: -1 = work index in its queue epoch (Gravity), 0..63 = constant");
+
+static unsigned long probe_out;
+module_param(probe_out, ulong, 0444);
+MODULE_PARM_DESC(probe_out, "debug: user VA of a 256-byte output the test pre-fills with 0xFF; time completion signals against it");
+
+static bool fault_check;
+module_param(fault_check, bool, 0444);
+MODULE_PARM_DESC(fault_check, "debug: read the UAT fault banks after every completed work and log new faults");
 
 static inline struct agx_g17x_dev *to_gdev(struct drm_device *ddev)
 {
@@ -269,7 +336,7 @@ static int setup_firmware(struct agx_g17x_dev *gdev)
 
 static int setup_context(struct agx_g17x_dev *gdev, struct agx_vm *vm)
 {
-    u32 i;
+    u32 i, n = 0;
     int rc;
 
     for (i = 0; i < ARRAY_SIZE(agx_cw_ctx_runs); i++) {
@@ -282,6 +349,19 @@ static int setup_context(struct agx_g17x_dev *gdev, struct agx_vm *vm)
         if (rc)
             return rc;
     }
+    for (i = 0; i < ARRAY_SIZE(agx_fixed_runs); i++) {
+        const struct agx_fixed_run *f = &agx_fixed_runs[i];
+
+        if (!(fixed_mask & BIT(f->group)))
+            continue;
+        rc = agx_vm_map_fixed(vm, f->va, f->pages, !f->ro);
+        if (rc) {
+            dev_err(gdev->dev, "compute: fixed page %#llx: %d (user binding there?)\n", f->va, rc);
+            return rc;
+        }
+        n += f->pages;
+    }
+    dev_info(gdev->dev, "compute: %u fixed user-range pages (mask %#x)\n", n, fixed_mask);
     agx_vm_flush_pt(vm);
     return 0;
 }
@@ -351,6 +431,9 @@ static int compute_setup(struct agx_g17x_dev *gdev, struct agx_vm *vm)
     struct agx_cw_retire zero = { 0, 0, 0 };
     int rc;
 
+    if (flush_id < -1 || flush_id > 63)
+        return -EINVAL;
+    agx_cw_flush_id = flush_id;
     cs->zero = (void *)get_zeroed_page(GFP_KERNEL);
     cs->wave = kvzalloc(sizeof(*cs->wave), GFP_KERNEL);
     if (!cs->zero || !cs->wave)
@@ -379,11 +462,58 @@ static int compute_setup(struct agx_g17x_dev *gdev, struct agx_vm *vm)
     return 0;
 }
 
+/*
+ * Debug (fault_check): log UAT faults latched by a work that still completed. Logs a bank only when its
+ * (info, addr) changes, and at most 16 times per driver load.
+ */
+static void check_latched_faults(struct agx_g17x_dev *gdev, u64 work)
+{
+    static u64 last_info[16], last_addr[16];
+    static u32 logged;
+    u32 bank;
+
+    for (bank = 0; bank < 16U && logged < 16U; bank++) {
+        u64 info, addr;
+
+        writel(bank, gdev->sgx_mmio + AGX_SGX_FAULT_BANK);
+        info = readq(gdev->sgx_mmio + AGX_SGX_FAULT_INFO);
+        addr = readq(gdev->sgx_mmio + AGX_SGX_FAULT_ADDR);
+        if (!(info & 1ULL) || (info == last_info[bank] && addr == last_addr[bank]))
+            continue;
+        last_info[bank] = info;
+        last_addr[bank] = addr;
+        logged++;
+        dev_warn(gdev->dev, "compute: work %llu completed with latched UAT fault bank %u info 0x%llx addr 0x%llx\n",
+                 work, bank, info, addr << 6);
+    }
+    writel(0, gdev->sgx_mmio + AGX_SGX_FAULT_BANK);
+}
+
 /* ---------------------------------------------------------------- one work */
+
+/*
+ * Completion fence. The status stamps, retirement, the CDM status register and the shared-support counter
+ * all change before the work's output is visible (driver runs 6-11: by 5-100 us, once by 3.7 ms). Ring 0's
+ * write position comes 100-250 us after the output, and the firmware's event message (EP 0x20, tag 0x42)
+ * comes about when the output becomes visible; in run 11 no work had both before its output.
+ * fence=1 (default) waits for both, on top of the status stamps; fence=0 is the old status-only check.
+ */
+static int fence = 1;
+module_param(fence, int, 0444);
+MODULE_PARM_DESC(fence, "completion fence: 1 = status + ring-0 position + firmware event message (default), 0 = status only");
+
+#define AGX_RING0_POS (AGX_HWDATA_VA + 0x2740U + 0x1CU)
+#define AGX_RING0_ENTRIES 0x800U
+
+static u32 fw_event_msgs(struct agx_g17x_dev *gdev)
+{
+    return gdev->asc[0].events + gdev->asc[1].events;
+}
 
 struct done_arg {
     const struct agx_cw_wave *w;
     u32 consumer;
+    u32 msgs;       /* firmware event messages counted before the work was published */
     int outcome;    /* 0 pending, 1 complete, -EIO fault */
 };
 
@@ -413,6 +543,14 @@ static bool work_done(struct agx_g17x_dev *gdev, void *arg)
         return false;
     if (!(sa[0] && sa[0] <= sa[1] && sb == sa[1] && tail[0] == sa[0] && tail[1] == sa[1]))
         return false;
+    if (fence) {
+        u32 pos;
+
+        if (fw_rd32(gdev, AGX_RING0_POS, &pos) || pos != (u32)(d->w->final % AGX_RING0_ENTRIES))
+            return false;
+        if (fw_event_msgs(gdev) == d->msgs)
+            return false;
+    }
     d->outcome = 1;
     return true;
 }
@@ -458,6 +596,151 @@ static int apply_ops(struct agx_g17x_dev *gdev, struct agx_vm *vm, const struct 
     return rc;
 }
 
+
+/*
+ * Debug (probe_out): find which firmware signal marks the point where a work's output is visible.
+ * After the kick, busy-poll every candidate and the output itself (the test pre-fills its first 256 bytes
+ * with 0xFF; a float result never has that pattern) and record when each first reaches its final state.
+ * lag = t(signal) - t(output visible); a negative lag means the signal came first (unsafe as a fence).
+ */
+enum { PS_DONE, PS_RETIRE, PS_RING, PS_COUNTER, PS_EVENT, PS_CDM, PS_MSG, PS_OUT, PS_N };
+static const char *const ps_name[PS_N] = {
+    "done(fence)", "retired", "ring0 pos", "shared+0x74", "event rec", "cdm status", "fw event msg", "output",
+};
+
+struct probe_stat {
+    u32 seen, early;
+    s64 min_lag, max_lag;   /* ns */
+};
+
+static struct probe_stat ps_stat[PS_N];
+static u32 ps_works, ps_detail, ps_timeouts;
+static u64 ps_iters, ps_iter_ns;
+
+static bool out_visible(struct agx_vm *vm)
+{
+    u32 o[64], j;
+
+    if (agx_vm_read_user(vm, probe_out, o, sizeof(o)))
+        return false;
+    for (j = 0; j < 64; j++)
+        if (o[j] == 0xFFFFFFFFU)
+            return false;
+    return true;
+}
+
+struct probe_pre {
+    u32 ring, counter, cdm, msgs;
+    u8 event[0x40];
+};
+
+static void probe_snapshot(struct agx_g17x_dev *gdev, const struct agx_cw_wave *w, struct probe_pre *p)
+{
+    fw_rd32(gdev, AGX_RING0_POS, &p->ring);
+    fw_rd32(gdev, w->shared + 0x74, &p->counter);
+    agx_uat_fw_read(gdev, w->event, p->event, sizeof(p->event));
+    p->cdm = readl(gdev->sgx_mmio + AGX_SGX_CDM_STATUS);
+    agx_asc_poll(gdev);
+    p->msgs = gdev->asc[0].events + gdev->asc[1].events;
+}
+
+static void probe_run(struct agx_g17x_dev *gdev, struct agx_vm *vm, const struct agx_cw_wave *w,
+                      const struct probe_pre *pre, struct done_arg *da, struct retire_arg *ra)
+{
+    s64 t[PS_N];
+    u32 cdm_vals[4] = { pre->cdm }, ncdm = 1, i, ring_end = 0, iters = 0;
+    u64 t0 = ktime_get_ns(), now;
+    bool fault = false;
+
+    for (i = 0; i < PS_N; i++)
+        t[i] = -1;
+    for (;;) {
+        u32 v;
+        u8 ev[0x40];
+
+        now = ktime_get_ns() - t0;
+        iters++;
+        /* Drain the firmware mailboxes as wait_for() does: the firmware may stall on a full outbox. */
+        if (agx_asc_poll(gdev))
+            break;
+        if (t[PS_MSG] < 0 && gdev->asc[0].events + gdev->asc[1].events != pre->msgs)
+            t[PS_MSG] = now;
+        if (t[PS_DONE] < 0) {
+            struct done_arg d = *da;
+
+            if (work_done(gdev, &d)) {
+                if (d.outcome < 0)
+                    fault = true;
+                t[PS_DONE] = now;
+            }
+        }
+        if (t[PS_RETIRE] < 0 && retired_cond(gdev, ra))
+            t[PS_RETIRE] = now;
+        if (t[PS_RING] < 0 && !fw_rd32(gdev, AGX_RING0_POS, &v) && v != pre->ring) {
+            t[PS_RING] = now;
+            ring_end = v;
+        }
+        if (t[PS_COUNTER] < 0 && !fw_rd32(gdev, w->shared + 0x74, &v) && v != pre->counter)
+            t[PS_COUNTER] = now;
+        if (!agx_uat_fw_read(gdev, w->event, ev, sizeof(ev)) && memcmp(ev, pre->event, sizeof(ev)))
+            t[PS_EVENT] = now;     /* last change */
+        v = readl(gdev->sgx_mmio + AGX_SGX_CDM_STATUS);
+        if (v != cdm_vals[ncdm - 1]) {
+            t[PS_CDM] = now;       /* last change */
+            if (ncdm < ARRAY_SIZE(cdm_vals))
+                cdm_vals[ncdm++] = v;
+        }
+        if (t[PS_OUT] < 0 && out_visible(vm))
+            t[PS_OUT] = ktime_get_ns() - t0;
+        if (fault)
+            break;
+        if (t[PS_DONE] >= 0 && t[PS_RETIRE] >= 0 && t[PS_RING] >= 0 && t[PS_COUNTER] >= 0 && t[PS_OUT] >= 0 &&
+            t[PS_MSG] >= 0 &&
+            now > max(max(max(t[PS_DONE], t[PS_OUT]), max(t[PS_RING], t[PS_COUNTER])), t[PS_MSG]) + 50000)
+            break;
+        if (now > 5000000) {
+            ps_timeouts++;
+            break;
+        }
+    }
+    ps_works++;
+    ps_iters += iters;
+    ps_iter_ns += ktime_get_ns() - t0;
+    if (t[PS_OUT] >= 0) {
+        for (i = 0; i < PS_OUT; i++) {
+            struct probe_stat *st = &ps_stat[i];
+            s64 lag;
+
+            if (t[i] < 0)
+                continue;
+            lag = t[i] - t[PS_OUT];
+            if (!st->seen || lag < st->min_lag)
+                st->min_lag = lag;
+            if (!st->seen || lag > st->max_lag)
+                st->max_lag = lag;
+            st->seen++;
+            if (lag < 0)
+                st->early++;
+        }
+    }
+    if (ps_detail < 8 || (ps_detail < 24 && (t[PS_OUT] < 0 || (t[PS_RING] >= 0 && t[PS_RING] < t[PS_OUT]) ||
+                                              (t[PS_MSG] >= 0 && t[PS_MSG] < t[PS_OUT])))) {
+        ps_detail++;
+        dev_info(gdev->dev,
+                 "probe work %llu (us from kick): done %lld retired %lld ring %lld (%#x>%#x, want %#llx) counter %lld cdm %lld msg %lld output %lld; %u polls\n",
+                 w->final, t[PS_DONE] / 1000, t[PS_RETIRE] / 1000, t[PS_RING] / 1000, pre->ring, ring_end,
+                 w->final & 0x7FFULL, t[PS_COUNTER] / 1000, t[PS_CDM] / 1000, t[PS_MSG] / 1000,
+                 t[PS_OUT] / 1000, iters);
+    }
+    if (w->final % 1400U == 0) {
+        dev_info(gdev->dev, "probe after %u works (%u timeouts, %llu ns per poll): lag = t(signal) - t(output visible)\n",
+                 ps_works, ps_timeouts, ps_iters ? ps_iter_ns / ps_iters : 0ULL);
+        for (i = 0; i < PS_OUT; i++)
+            dev_info(gdev->dev, "probe   %-13s seen %5u early %5u lag min %6lld max %6lld ns\n", ps_name[i],
+                     ps_stat[i].seen, ps_stat[i].early, ps_stat[i].min_lag, ps_stat[i].max_lag);
+    }
+}
+
 static int compute_run(struct agx_g17x_dev *gdev, struct agx_vm *vm, u64 cdm_base, u64 cdm_end,
                        u64 res_src, u32 res_size)
 {
@@ -465,12 +748,17 @@ static int compute_run(struct agx_g17x_dev *gdev, struct agx_vm *vm, u64 cdm_bas
     struct agx_cw_wave *w = cs->wave;
     struct retire_arg ra;
     struct done_arg da;
+    struct probe_pre pre;
     u32 i, producer;
     int rc;
 
     rc = agx_cw_build(&cs->addrs, cs->completed, cdm_base, cdm_end, w);
     if (rc)
         return rc;
+    rc = agx_asc_poll(gdev);
+    if (rc)
+        return rc;
+    da.msgs = fw_event_msgs(gdev);
     if (!retired_is(gdev, &cs->addrs, w->before)) {
         dev_err(gdev->dev, "compute: predecessor has not retired\n");
         return -EIO;
@@ -511,17 +799,21 @@ static int compute_run(struct agx_g17x_dev *gdev, struct agx_vm *vm, u64 cdm_bas
         return -EIO;
     }
 
+    ra.a = &w->addrs;
+    ra.want = w->after;
+    da.w = w;
+    da.outcome = 0;
+    if (probe_out)
+        probe_snapshot(gdev, w, &pre);
     rc = apply_ops(gdev, vm, w, AGX_CW_RELEASE);
     if (!rc)
         rc = agx_asc_send_ep(gdev, 0, ((u64)AGX_MSG_WORK_KICK << 48) | 0xAULL, AGX_EP_WORK);
     if (rc)
         return rc;
+    if (probe_out)
+        probe_run(gdev, vm, w, &pre, &da, &ra);
 
-    ra.a = &w->addrs;
-    ra.want = w->after;
     rc = wait_for(gdev, retired_cond, &ra, "compute retirement");
-    da.w = w;
-    da.outcome = 0;
     if (!rc)
         rc = wait_for(gdev, work_done, &da, "compute completion");
     if (!rc && da.outcome < 0) {
@@ -534,6 +826,8 @@ static int compute_run(struct agx_g17x_dev *gdev, struct agx_vm *vm, u64 cdm_bas
     }
     cs->completed = w->final;
     cs->addrs = w->addrs;
+    if (fault_check)
+        check_latched_faults(gdev, w->final);
     agx_vm_sync_user_bos(vm);
     return 0;
 }
