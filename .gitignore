@@ -25,3 +25,7 @@ modules.order
 /work/agx-local/g17x_initdata_chip.py
 /work/agx-macos/add64
 /work/agx-macos/oracle
+
+# G17X ISA decoding: macOS compiler output and locally built tools
+/work/g17x-isa/corpus/
+/work/g17x-isa/bin/

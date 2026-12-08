@@ -23,6 +23,8 @@ if os.environ.get("GRAVITY_PROXYCLIENT"):
     sys.path.insert(0, os.environ["GRAVITY_PROXYCLIENT"])
 from m1n1.drm_shim.g17g_backend import build_add_compute_graph, context1_page_images  # noqa: E402
 import g17x_compute as gx  # noqa: E402
+sys.path.insert(0, os.path.join(A, "..", "g17x-isa"))
+from launch import launch_program  # noqa: E402
 
 PAGE = 0x4000
 BASE = 0x10001000000
@@ -38,7 +40,17 @@ def main():
                                  caller_cdm_address=BASE + 0x10000, caller_resource_address=res_va,
                                  first_dispatch_buffers=bufs)
     for sa in wg["shader_addresses"]:
-        wg["context1_writes"][sa] = gx.g17x_shader_page(wg["context1_writes"][sa], "macos")
+        # The launch program comes from our assembler (work/g17x-isa/launch.py); the old path (Gravity's G17G
+        # bytes with the G17X patches) is kept only as a cross-check.
+        legacy = gx.g17x_shader_page(wg["context1_writes"][sa], "macos")
+        ncopies = sum(1 for k in range(0, len(legacy), gx.SHADER_STRIDE) if legacy[k] == 0x2C)
+        page = bytearray(len(legacy))
+        for k in range(ncopies):
+            prog = launch_program(res_va + gx.RES_G17X_BASE + (k + 1) * 0x20, clusters=4)
+            page[k * gx.SHADER_STRIDE:k * gx.SHADER_STRIDE + len(prog)] = prog
+        if bytes(page) != bytes(legacy):
+            raise SystemExit("assembled launch program differs from the legacy shader page")
+        wg["context1_writes"][sa] = bytes(page)
     if not gx.g17x_support_writes(wg["context1_writes"], "macos", "macos", support):
         raise SystemExit("support layout not applied")
     own = {(addr + o) & ~(PAGE - 1) for addr, body in wg["context1_writes"].items()
